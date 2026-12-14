@@ -3,12 +3,14 @@ use crate::{
     app::{App, Kind, Project, Resource},
 };
 use std::{
+    collections::HashMap,
     sync::mpsc::{self, Receiver, Sender},
     thread,
 };
 
 enum Update {
     Projects(Result<Vec<Project>, String>),
+    Regions(Result<HashMap<u64, String>, String>),
     Resources {
         generation: u64,
         project_id: u64,
@@ -35,11 +37,31 @@ impl Live {
         }
     }
 
+    fn begin_batch(&mut self, app: &mut App) {
+        self.api.begin_batch();
+        app.api_unexpected_status = false;
+    }
+
+    fn load_regions(&mut self, app: &mut App) {
+        if app.regions_loading {
+            return;
+        }
+        app.regions_loading = true;
+        app.regions_error = false;
+        let tx = self.tx.clone();
+        let api = self.api.clone();
+        thread::spawn(move || {
+            let _ = tx.send(Update::Regions(api.region_names()));
+        });
+    }
+
     pub fn load_projects(&mut self, app: &mut App) {
         if app.project_loading {
             return;
         }
         self.generation = self.generation.wrapping_add(1);
+        self.begin_batch(app);
+        self.load_regions(app);
         app.project_loading = true;
         app.project_error = None;
         app.project_picker = None;
@@ -54,6 +76,10 @@ impl Live {
     }
 
     pub fn load_resources(&mut self, app: &mut App) {
+        self.load_resources_inner(app, true);
+    }
+
+    fn load_resources_inner(&mut self, app: &mut App, new_batch: bool) {
         let Some(project_id) = app.current_project().map(|p| p.id) else {
             return;
         };
@@ -61,6 +87,12 @@ impl Live {
         app.resources.clear();
         app.index = 0;
         app.detail = false;
+        if new_batch {
+            self.begin_batch(app);
+            if app.regions_error {
+                self.load_regions(app);
+            }
+        }
         app.loading = [true; 2];
         app.errors = [None, None];
         for kind in [Kind::Vm, Kind::BareMetal] {
@@ -85,6 +117,13 @@ impl Live {
         }
         while let Ok(update) = self.rx.try_recv() {
             match update {
+                Update::Regions(result) => {
+                    app.regions_loading = false;
+                    match result {
+                        Ok(names) => app.region_names = names,
+                        Err(_) => app.regions_error = true,
+                    }
+                }
                 Update::Projects(result) => {
                     app.project_loading = false;
                     match result {
@@ -98,7 +137,7 @@ impl Live {
                             if app.current_project().map(|p| p.id) != old {
                                 app.query.clear();
                             }
-                            self.load_resources(app);
+                            self.load_resources_inner(app, false);
                         }
                         Err(error) => app.project_error = Some(format!("Projects: {error}")),
                     }
@@ -113,6 +152,7 @@ impl Live {
                 }
             }
         }
+        app.api_unexpected_status = self.api.has_unexpected_status();
     }
 }
 
@@ -148,6 +188,7 @@ mod tests {
         let mut app = App::live();
         app.projects = vec![Project {
             id: 2,
+            client_id: Some(101),
             name: "B".into(),
         }];
         app.loading = [true; 2];
@@ -166,6 +207,7 @@ mod tests {
                 name: "live-vm-b".into(),
                 region: "2".into(),
                 status: "ACTIVE".into(),
+                created_at: "—".into(),
                 id: "vm-b".into(),
                 ip: "—".into(),
             }]),

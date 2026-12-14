@@ -1,10 +1,12 @@
+use crate::api::RequestLog;
 use crossterm::event::KeyCode;
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashMap};
 
 const PROJECTS: [&str; 2] = ["qa-sandbox", "integration-lab"];
 
 pub struct Project {
     pub id: u64,
+    pub client_id: Option<u64>,
     pub name: String,
 }
 
@@ -22,6 +24,7 @@ pub struct Resource {
     pub name: Cow<'static, str>,
     pub region: Cow<'static, str>,
     pub status: Cow<'static, str>,
+    pub created_at: Cow<'static, str>,
     pub id: Cow<'static, str>,
     pub ip: Cow<'static, str>,
 }
@@ -34,6 +37,7 @@ macro_rules! demo {
             name: Cow::Borrowed($name),
             region: Cow::Borrowed($region),
             status: Cow::Borrowed($status),
+            created_at: Cow::Borrowed("2025-01-01T10:00:00Z"),
             id: Cow::Borrowed(concat!("00000000-0000-4000-8000-0000000000", $n)),
             ip: Cow::Borrowed($ip),
         }
@@ -82,6 +86,10 @@ pub struct App {
     pub projects: Vec<Project>,
     pub resources: Vec<Resource>,
     pub project_loading: bool,
+    pub region_names: HashMap<u64, String>,
+    pub regions_loading: bool,
+    pub regions_error: bool,
+    pub api_unexpected_status: bool,
     pub project_error: Option<String>,
     pub loading: [bool; 2],
     pub errors: [Option<String>; 2],
@@ -92,7 +100,7 @@ pub struct App {
     pub searching: bool,
     pub detail: bool,
     pub show_logs: bool,
-    pub request_logs: Vec<String>,
+    pub request_logs: Vec<RequestLog>,
     pub notice: &'static str,
 }
 
@@ -105,6 +113,7 @@ impl Default for App {
             .enumerate()
             .map(|(id, name)| Project {
                 id: id as u64,
+                client_id: Some(101 + id as u64),
                 name: (*name).into(),
             })
             .collect();
@@ -126,6 +135,10 @@ impl App {
             projects: vec![],
             resources: vec![],
             project_loading: false,
+            region_names: HashMap::new(),
+            regions_loading: false,
+            regions_error: false,
+            api_unexpected_status: false,
             project_error: None,
             loading: [false; 2],
             errors: [None, None],
@@ -163,6 +176,24 @@ impl App {
         self.errors[slot].as_deref().map(|error| (error, true))
     }
 
+    pub fn keystone_name(&self, resource: &Resource) -> &str {
+        if !self.live {
+            return match resource.region.as_ref() {
+                "FRA" => "FRA-TEST",
+                "LUX" => "LUX-TEST",
+                "WAW" => "WAW-TEST",
+                _ => "—",
+            };
+        }
+        resource
+            .region
+            .parse::<u64>()
+            .ok()
+            .and_then(|id| self.region_names.get(&id))
+            .map(String::as_str)
+            .unwrap_or("—")
+    }
+
     pub fn visible(&self) -> Vec<&Resource> {
         let query = self.query.to_ascii_lowercase();
         self.resources
@@ -170,9 +201,10 @@ impl App {
             .filter(|r| {
                 self.current_project().is_some_and(|p| r.project_id == p.id)
                     && r.kind == self.kind
-                    && [&r.name, &r.region, &r.status, &r.id, &r.ip]
+                    && ([&r.name, &r.region, &r.status, &r.id, &r.ip, &r.created_at]
                         .iter()
                         .any(|s| s.to_ascii_lowercase().contains(&query))
+                        || self.keystone_name(r).to_ascii_lowercase().contains(&query))
             })
             .collect()
     }

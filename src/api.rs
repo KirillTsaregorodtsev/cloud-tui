@@ -7,10 +7,13 @@ use reqwest::{
 };
 use serde::{de::DeserializeOwned, Deserialize};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::Read,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const PAGE_SIZE: usize = 100;
@@ -22,7 +25,32 @@ pub struct Api {
     base: Url,
     key: HeaderValue,
     client: Client,
-    logs: Arc<Mutex<VecDeque<String>>>,
+    logs: Arc<Mutex<VecDeque<RequestLog>>>,
+    unexpected_status: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RequestLog {
+    pub time_utc: String,
+    pub uri: String,
+    pub status: Option<u16>,
+    pub outcome: String,
+    pub elapsed_ms: u128,
+    pub request_id: Option<String>,
+}
+
+fn utc_time(time: SystemTime) -> String {
+    let seconds = time
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        % 86_400;
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
 }
 
 #[derive(Deserialize)]
@@ -33,7 +61,14 @@ struct Page<T> {
 #[derive(Deserialize)]
 struct ProjectRow {
     id: u64,
+    client_id: Option<u64>,
     name: String,
+}
+
+#[derive(Deserialize)]
+struct RegionRow {
+    id: u64,
+    keystone_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -41,6 +76,7 @@ struct ResourceRow {
     id: String,
     name: Option<String>,
     region_id: Option<u64>,
+    created_at: Option<String>,
     status: Option<String>,
     interfaces: Option<Vec<Interface>>,
 }
@@ -102,10 +138,20 @@ impl Api {
             key,
             client,
             logs: Arc::default(),
+            unexpected_status: Arc::default(),
         })
     }
 
-    pub fn request_logs(&self) -> Vec<String> {
+    pub(crate) fn begin_batch(&mut self) {
+        // Old workers retain the old flag, not the current batch's flag.
+        self.unexpected_status = Arc::default();
+    }
+
+    pub(crate) fn has_unexpected_status(&self) -> bool {
+        self.unexpected_status.load(Ordering::Relaxed)
+    }
+
+    pub fn request_logs(&self) -> Vec<RequestLog> {
         self.logs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -114,15 +160,26 @@ impl Api {
             .collect()
     }
 
-    fn log_request(&self, result: &str, target: &str, elapsed: Duration) {
+    fn log_request(
+        &self,
+        status: Option<u16>,
+        outcome: String,
+        uri: String,
+        elapsed: Duration,
+        request_id: Option<String>,
+    ) {
         let mut logs = self.logs.lock().unwrap_or_else(|e| e.into_inner());
         if logs.len() == MAX_LOGS {
             logs.pop_front();
         }
-        logs.push_back(format!(
-            "GET {result} · {} ms · {target}",
-            elapsed.as_millis()
-        ));
+        logs.push_back(RequestLog {
+            time_utc: utc_time(SystemTime::now()),
+            uri,
+            status,
+            outcome,
+            elapsed_ms: elapsed.as_millis(),
+            request_id,
+        });
     }
 
     pub fn projects(&self) -> Result<Vec<Project>, String> {
@@ -131,8 +188,17 @@ impl Api {
             .into_iter()
             .map(|p| Project {
                 id: p.id,
+                client_id: p.client_id,
                 name: label(Some(p.name)),
             })
+            .collect())
+    }
+
+    pub fn region_names(&self) -> Result<HashMap<u64, String>, String> {
+        Ok(self
+            .list("v1/regions", |r: &RegionRow| r.id)?
+            .into_iter()
+            .map(|r| (r.id, label(r.keystone_name)))
             .collect())
     }
 
@@ -159,6 +225,7 @@ impl Api {
                     name: label(r.name).into(),
                     region: label(r.region_id.map(|id| id.to_string())).into(),
                     status: label(r.status.map(|s| s.to_ascii_uppercase())).into(),
+                    created_at: label(r.created_at).into(),
                     id: label(Some(r.id)).into(),
                     ip: label(ip).into(),
                 }
@@ -183,14 +250,18 @@ impl Api {
             url.query_pairs_mut()
                 .append_pair("limit", &PAGE_SIZE.to_string())
                 .append_pair("offset", &offset.to_string());
-            // Only the path and our own numeric paging parameters are shown.
+            // The URL has no user info; only our own numeric query parameters are logged.
             let secret = self
                 .key
                 .to_str()
                 .unwrap_or_default()
                 .trim_start_matches("APIKey ");
-            let target = format!("{}?limit={PAGE_SIZE}&offset={offset}", url.path())
-                .replace(secret, "[redacted]");
+            let target = format!(
+                "{}{}?limit={PAGE_SIZE}&offset={offset}",
+                url.origin().ascii_serialization(),
+                url.path()
+            )
+            .replace(secret, "[redacted]");
             let started = Instant::now();
             let response = self
                 .client
@@ -204,10 +275,13 @@ impl Api {
                     } else {
                         "Could not reach API (network or TLS error)"
                     };
-                    self.log_request(error, &target, started.elapsed());
+                    self.log_request(None, error.into(), target.clone(), started.elapsed(), None);
                     error.to_string()
                 })?;
             let status = response.status();
+            if status != reqwest::StatusCode::OK {
+                self.unexpected_status.store(true, Ordering::Relaxed);
+            }
             let header_id = response
                 .headers()
                 .get("x-request-id")
@@ -231,11 +305,12 @@ impl Api {
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
                 });
-            let outcome = match id {
-                Some(id) => format!("HTTP {} · request_id {id}", status.as_u16()),
-                None => format!("HTTP {}", status.as_u16()),
+            let http = format!("HTTP {}", status.as_u16());
+            let outcome = match &id {
+                Some(id) => format!("{http} · request_id {id}"),
+                None => http.clone(),
             };
-            self.log_request(&outcome, &target, started.elapsed());
+            self.log_request(Some(status.as_u16()), http, target, started.elapsed(), id);
             read.map_err(|_| "Could not read API response".to_string())?;
             if !status.is_success() {
                 return Err(outcome);
@@ -314,6 +389,14 @@ mod tests {
     }
 
     #[test]
+    fn log_time_includes_seconds_in_utc() {
+        assert_eq!(
+            utc_time(UNIX_EPOCH + Duration::from_secs(86_400 + 3 * 3600 + 4 * 60 + 5)),
+            "03:04:05"
+        );
+    }
+
+    #[test]
     fn http_log_keeps_actual_prefixed_path_status_and_id_without_body_or_key() {
         let (url, task) = mock(vec![(
             "/cloud/v1/projects?limit=100&offset=0",
@@ -327,11 +410,65 @@ mod tests {
         );
         let logs = client.request_logs();
         assert_eq!(logs.len(), 1);
-        assert!(logs[0].contains("GET HTTP 404 · request_id test-404"));
-        assert!(logs[0].contains("/cloud/v1/projects?limit=100&offset=0"));
+        let entry = &logs[0];
+        assert_eq!(entry.outcome, "HTTP 404");
+        assert_eq!(entry.status, Some(404));
+        assert_eq!(
+            entry.uri,
+            format!("{url}/cloud/v1/projects?limit=100&offset=0")
+        );
+        assert_eq!(entry.request_id.as_deref(), Some("test-404"));
+        let rendered = format!("{entry:?}");
         assert!(
-            !logs[0].contains("synthetic-test-key")
-                && !logs[0].contains("private-response-content")
+            !rendered.contains("synthetic-test-key")
+                && !rendered.contains("private-response-content")
+        );
+        task.join().unwrap();
+    }
+
+    #[test]
+    fn a_non_200_response_marks_only_its_own_batch() {
+        let (url, task) = mock(vec![
+            (
+                "/cloud/v1/projects?limit=100&offset=0",
+                201,
+                r#"{"results":[]}"#,
+            ),
+            (
+                "/cloud/v1/projects?limit=100&offset=0",
+                200,
+                r#"{"results":[]}"#,
+            ),
+        ]);
+        let mut client = Api::new_inner(&url, "synthetic-test-key", true).unwrap();
+        let stale_worker = client.clone();
+        client.begin_batch();
+        assert!(stale_worker.projects().is_ok());
+        assert!(stale_worker.has_unexpected_status());
+        assert!(!client.has_unexpected_status());
+        assert!(client.projects().is_ok());
+        assert!(!client.has_unexpected_status());
+        task.join().unwrap();
+    }
+
+    #[test]
+    fn region_list_uses_keystone_name_not_display_name() {
+        let (url, task) = mock(vec![
+            (
+                "/cloud/v1/regions?limit=100&offset=0",
+                200,
+                r#"{"results":[{"id":12,"name":"Display","keystone_name":"ED-9"}]}"#,
+            ),
+            (
+                "/cloud/v1/regions?limit=100&offset=1",
+                200,
+                r#"{"results":[]}"#,
+            ),
+        ]);
+        let client = Api::new_inner(&url, "synthetic-test-key", true).unwrap();
+        assert_eq!(
+            client.region_names().unwrap().get(&12).map(String::as_str),
+            Some("ED-9")
         );
         task.join().unwrap();
     }
@@ -342,7 +479,7 @@ mod tests {
             (
                 "/cloud/v1/projects?limit=100&offset=0",
                 200,
-                r#"{"count":2,"results":[{"id":7,"name":"QA"}]}"#,
+                r#"{"count":2,"results":[{"id":7,"name":"QA","client_id":123}]}"#,
             ),
             (
                 "/cloud/v1/projects?limit=100&offset=1",
@@ -358,6 +495,8 @@ mod tests {
         let client = Api::new_inner(&url, "synthetic-test-key", true).unwrap();
         let items = client.projects().unwrap();
         assert_eq!(items.iter().map(|p| p.id).collect::<Vec<_>>(), [7, 8]);
+        assert_eq!(items[0].client_id, Some(123));
+        assert_eq!(items[1].client_id, None);
         task.join().unwrap();
     }
 
@@ -367,7 +506,7 @@ mod tests {
             (
                 "/proxy/cloud/v1/projects/7/instances?limit=100&offset=0",
                 200,
-                r#"{"count":1,"results":[{"id":"vm-1","name":"VM","status":"active","region_id":12,"interfaces":[{"ip_assignments":[{"ip_address":"192.0.2.8"}]}]}]}"#,
+                r#"{"count":1,"results":[{"id":"vm-1","name":"VM","status":"active","region_id":12,"created_at":"2023-11-07T05:31:56Z","interfaces":[{"ip_assignments":[{"ip_address":"192.0.2.8"}]}]}]}"#,
             ),
             (
                 "/proxy/cloud/v1/projects/7/instances?limit=100&offset=1",
@@ -391,6 +530,7 @@ mod tests {
             ),
             ("12", "ACTIVE", "192.0.2.8")
         );
+        assert_eq!(vm[0].created_at, "2023-11-07T05:31:56Z");
         let message = client.resources(7, Kind::BareMetal).err().unwrap();
         assert!(
             message.contains("403")

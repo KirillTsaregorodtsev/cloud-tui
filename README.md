@@ -1,6 +1,9 @@
 # Cloud TUI
 
-A small read-only terminal UI for Gcore Cloud. It starts with **synthetic** data and no network requests. Opt in to live lists with `--live`. The green dot indicates local UI activity, not API health.
+A small read-only terminal UI for Gcore Cloud. It starts with **synthetic** data and no network requests. Opt in to live lists with `--live`. The blinking `UI` dot shows local UI activity. The separate `API` dot is gray
+in the offline demo, yellow while requests are pending, green when the current
+load or refresh completes with all HTTP 200 responses, and red on an error.
+Red takes priority over pending. No extra health-check requests are sent.
 
 ## Terminal preview
 
@@ -44,7 +47,7 @@ Use an interactive terminal. At 84 columns or wider, the inventory and selection
 | `P` | Refresh the project list (live only) |
 | `q` / Ctrl-C | Quit |
 
-The picker starts on the current project. Switching clears the old resource filter and keeps the active VM or Bare Metal tab.
+The header displays the selected project name and ID; in live mode it also displays the selected project’s client ID when the API provides it. The picker starts on the current project. Switching clears the old resource filter and keeps the active VM or Bare Metal tab.
 
 Clipboard uses `pbcopy` on macOS and `wl-copy` or `xclip` on Linux. If unavailable, open Details to view the full ID. The example IP addresses are from documentation ranges.
 
@@ -103,13 +106,14 @@ podman run --rm -it -e GCLOUD_API_KEY -e GCLOUD_API_URL cloud-tui:local --live
 The app sends only GET requests to the documented lists for
 [projects](https://docs.gcore.com/api-reference/cloud/projects/list-projects),
 [instances](https://docs.gcore.com/api-reference/cloud/instances/list-instances),
-and [bare metal](https://docs.gcore.com/api-reference/cloud/bare-metal/list-bare-metal-servers).
+and [bare metal](https://docs.gcore.com/api-reference/cloud/bare-metal/list-bare-metal-servers), plus the [region directory](https://docs.gcore.com/api-reference/cloud/regions/list-regions).
 The VM and Bare Metal tabs load independently across all regions for the project;
-the region column uses API region IDs. Errors show the HTTP status and request ID
+the region columns show the API region ID and its Keystone name from the region directory. Inventory shows creation time after status; on narrow terminals the extra columns stay available in Details. Missing metadata does not block inventory loading. Errors show the HTTP status and request ID
 when available. Blank or unavailable fields are shown as a dash. The client does
 not follow HTTP redirects, and does not fall back to demo data in live mode.
 
 Press `l` (Logs, next to Refresh) to toggle the HTTP panel above the filter.
-It shows the newest completed requests, their paths, HTTP status or network error,
-duration, and request ID when available. Logs stay in memory; no header values
+It shows completed requests, newest first: UTC time (HH:MM:SS), method and
+colored status (or network error), request URI, duration, and request ID.
+Logs stay in memory; no header values
 other than validated request IDs, credentials, or response bodies are shown.
