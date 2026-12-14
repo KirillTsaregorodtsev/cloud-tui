@@ -3,9 +3,9 @@ use std::path::Path;
 
 pub const HELP: &str = r#"cloud-tui [--demo | --live [--base-url HTTPS_URL] [--config PATH] [--api-key KEY]]
 Without --live, runs offline demo. In live mode:
-  URL: --base-url > GCORE_API_URL > config base_url (required)
-  key: --api-key > GCORE_API_KEY > config api_key
-  Config is a private JSON file. Prefer GCORE_API_KEY to passing a key as an argument."#;
+  URL: --base-url > GCLOUD_API_URL > config base_url (required)
+  key: --api-key > GCLOUD_API_KEY > config api_key
+  Config is a private JSON file. Prefer GCLOUD_API_KEY to passing a key as an argument."#;
 
 pub enum Launch {
     Help,
@@ -59,13 +59,13 @@ pub fn parse(
         .transpose()?
         .unwrap_or_default();
     let base = base
-        .or_else(|| env("GCORE_API_URL").filter(|s| !s.trim().is_empty()))
+        .or_else(|| env("GCLOUD_API_URL").filter(|s| !s.trim().is_empty()))
         .or(file.base_url)
-        .ok_or("Set the HTTPS API URL with --base-url, GCORE_API_URL, or base_url in --config")?;
+        .ok_or("Set the HTTPS API URL with --base-url, GCLOUD_API_URL, or base_url in --config")?;
     let key = key
-        .or_else(|| env("GCORE_API_KEY").filter(|s| !s.trim().is_empty()))
+        .or_else(|| env("GCLOUD_API_KEY").filter(|s| !s.trim().is_empty()))
         .or(file.api_key)
-        .ok_or("Set GCORE_API_KEY, --api-key or api_key in --config")?;
+        .ok_or("Set GCLOUD_API_KEY, --api-key or api_key in --config")?;
     Ok(Launch::Live { base, key })
 }
 
@@ -100,8 +100,8 @@ mod tests {
     use super::*;
     fn read(args: &[&str]) -> Result<Launch, String> {
         parse(args.iter().map(|s| (*s).into()), |key| match key {
-            "GCORE_API_KEY" => Some("dummy-env-key".into()),
-            "GCORE_API_URL" => Some("https://example.com".into()),
+            "GCLOUD_API_KEY" => Some("dummy-env-key".into()),
+            "GCLOUD_API_URL" => Some("https://example.com".into()),
             _ => None,
         })
     }
@@ -161,7 +161,7 @@ mod tests {
             ("https://example.org", "synthetic-file-key")
         );
         let Launch::Live { key, .. } = parse(args(), |k| {
-            (k == "GCORE_API_KEY").then(|| "synthetic-env-key".into())
+            (k == "GCLOUD_API_KEY").then(|| "synthetic-env-key".into())
         })
         .unwrap() else {
             panic!()

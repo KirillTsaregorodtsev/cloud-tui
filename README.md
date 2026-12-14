@@ -77,14 +77,14 @@ build scripts):
 
 ```sh
 cargo build --locked
-# Populate GCORE_API_KEY securely in the environment before running:
-GCORE_API_URL=https://api.gcore.com ./target/debug/cloud-tui --live
+# Populate GCLOUD_API_KEY securely in the environment before running:
+GCLOUD_API_URL=https://api.gcore.com ./target/debug/cloud-tui --live
 ```
 
 Configuration precedence:
 
-- URL: `--base-url` → `GCORE_API_URL` → `base_url` in `--config`.
-- Key: `--api-key` → `GCORE_API_KEY` → `api_key` in `--config`. Prefer the
+- URL: `--base-url` → `GCLOUD_API_URL` → `base_url` in `--config`.
+- Key: `--api-key` → `GCLOUD_API_KEY` → `api_key` in `--config`. Prefer the
   environment or a private file: arguments can be visible in process lists or
   shell history.
 
@@ -95,7 +95,7 @@ Do not paste, log, or commit real credentials.
 ```sh
 # Build without credentials; pass the key by environment variable name at runtime.
 podman build -t cloud-tui:local .
-podman run --rm -it -e GCORE_API_KEY -e GCORE_API_URL cloud-tui:local --live
+podman run --rm -it -e GCLOUD_API_KEY -e GCLOUD_API_URL cloud-tui:local --live
 ```
 
 The app sends only GET requests to the documented lists for

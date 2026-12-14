@@ -92,7 +92,7 @@ fn copy(id: &str) -> io::Result<()> {
     for (tool, args) in tools {
         let Ok(mut child) = Command::new(tool)
             .args(*args)
-            .env_remove("GCORE_API_KEY")
+            .env_remove("GCLOUD_API_KEY")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
