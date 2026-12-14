@@ -1,4 +1,4 @@
-use crate::app::{Kind, Project, Resource};
+use crate::app::{DetailKey, Kind, Project, Resource, ResourceDetails};
 use reqwest::{
     blocking::Client,
     header::{HeaderValue, AUTHORIZATION},
@@ -88,6 +88,30 @@ struct Interface {
 #[derive(Deserialize)]
 struct InterfaceIp {
     ip_address: String,
+    floating_ip: Option<FloatingIp>,
+}
+
+#[derive(Deserialize)]
+struct FloatingIp {
+    ip_address: String,
+}
+
+#[derive(Deserialize)]
+struct DetailsRow {
+    #[serde(flatten)]
+    resource: ResourceRow,
+    flavor_name: Option<String>,
+    updated_at: Option<String>,
+    image_id: Option<String>,
+    boot_volume_id: Option<String>,
+    data_volume_ids: Option<Vec<String>>,
+}
+
+fn resource_collection(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Vm => "instances",
+        Kind::BareMetal => "baremetal/servers",
+    }
 }
 
 #[derive(Deserialize)]
@@ -129,6 +153,7 @@ impl Api {
         key.set_sensitive(true);
         let client = Client::builder()
             .redirect(Policy::none())
+            .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
             .build()
@@ -149,6 +174,10 @@ impl Api {
 
     pub(crate) fn has_unexpected_status(&self) -> bool {
         self.unexpected_status.load(Ordering::Relaxed)
+    }
+
+    pub fn origin(&self) -> String {
+        self.base.origin().ascii_serialization()
     }
 
     pub fn request_logs(&self) -> Vec<RequestLog> {
@@ -203,10 +232,7 @@ impl Api {
     }
 
     pub fn resources(&self, project_id: u64, kind: Kind) -> Result<Vec<Resource>, String> {
-        let suffix = match kind {
-            Kind::Vm => "instances",
-            Kind::BareMetal => "baremetal/servers",
-        };
+        let suffix = resource_collection(kind);
         let path = format!("v1/projects/{project_id}/{suffix}");
         Ok(self
             .list(&path, |r: &ResourceRow| r.id.clone())?
@@ -233,6 +259,143 @@ impl Api {
             .collect())
     }
 
+    pub fn resource_details(&self, key: &DetailKey) -> Result<ResourceDetails, String> {
+        if key.id.is_empty()
+            || key.id.len() > 128
+            || !key
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err("Invalid resource ID".into());
+        }
+        let path = format!(
+            "v1/projects/{}/{}/{}",
+            key.project_id,
+            resource_collection(key.kind),
+            key.id
+        );
+        let url = self
+            .base
+            .join(&path)
+            .map_err(|_| "Invalid API path".to_string())?;
+        let row: DetailsRow = serde_json::from_slice(&self.get_bytes(url, true)?)
+            .map_err(|_| "Unexpected resource details response".to_string())?;
+        if row.resource.id != key.id {
+            return Err("API returned details for a different resource".into());
+        }
+        let mut ips = Vec::new();
+        let mut public_ips = Vec::new();
+        let interfaces = row.resource.interfaces.unwrap_or_default();
+        let ports = interfaces.len();
+        for assignment in interfaces
+            .into_iter()
+            .flat_map(|i| i.ip_assignments.into_iter().flatten())
+        {
+            if let Ok(ip) = assignment.ip_address.parse::<std::net::IpAddr>() {
+                if ips.len() < 12 && !ips.contains(&ip) {
+                    ips.push(ip);
+                }
+            }
+            if let Some(ip) = assignment
+                .floating_ip
+                .and_then(|x| x.ip_address.parse::<std::net::IpAddr>().ok())
+            {
+                if public_ips.len() < 12 && !public_ips.contains(&ip) {
+                    public_ips.push(ip);
+                }
+            }
+        }
+        Ok(ResourceDetails {
+            name: label(row.resource.name),
+            status: label(row.resource.status.map(|s| s.to_ascii_uppercase())),
+            region_id: row.resource.region_id,
+            flavor: label(row.flavor_name),
+            created_at: label(row.resource.created_at),
+            updated_at: label(row.updated_at),
+            image_id: label(row.image_id),
+            boot_volume_id: label(row.boot_volume_id),
+            data_volumes: row.data_volume_ids.map_or(0, |v| v.len()),
+            ports,
+            ips: ips.into_iter().map(|v| v.to_string()).collect(),
+            public_ips: public_ips.into_iter().map(|v| v.to_string()).collect(),
+        })
+    }
+
+    fn get_bytes(&self, url: Url, require_ok: bool) -> Result<Vec<u8>, String> {
+        // Log from the cloud path onward, plus only our own paging query.
+        let secret = self
+            .key
+            .to_str()
+            .unwrap_or_default()
+            .trim_start_matches("APIKey ");
+        let path = url.path();
+        let path = path
+            .find("/cloud/")
+            .map_or(path.trim_start_matches('/'), |i| &path[i + 1..]);
+        let target = url
+            .query()
+            .map_or_else(|| path.to_owned(), |q| format!("{path}?{q}"))
+            .replace(secret, "[redacted]");
+        let started = Instant::now();
+        let response = self
+            .client
+            .get(url)
+            .header(AUTHORIZATION, self.key.clone())
+            .header("Accept", "application/json")
+            .send()
+            .map_err(|e| {
+                let error = if e.is_timeout() {
+                    "Request timed out"
+                } else {
+                    "Could not reach API (network or TLS error)"
+                };
+                self.log_request(None, error.into(), target.clone(), started.elapsed(), None);
+                error.to_string()
+            })?;
+        let status = response.status();
+        if status != reqwest::StatusCode::OK {
+            self.unexpected_status.store(true, Ordering::Relaxed);
+        }
+        let header_id = response
+            .headers()
+            .get("x-request-id")
+            .and_then(|s| s.to_str().ok())
+            .map(str::to_owned);
+        let mut bytes = Vec::new();
+        let read = response.take(MAX_BODY + 1).read_to_end(&mut bytes);
+        let id = (!status.is_success())
+            .then(|| {
+                serde_json::from_slice::<Problem>(&bytes)
+                    .ok()
+                    .and_then(|e| e.request_id)
+            })
+            .flatten()
+            .or(header_id)
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 96
+                    && !id.contains(secret)
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            });
+        let http = format!("HTTP {}", status.as_u16());
+        let outcome = match &id {
+            Some(id) => format!("{http} · request_id {id}"),
+            None => http.clone(),
+        };
+        self.log_request(Some(status.as_u16()), http, target, started.elapsed(), id);
+        read.map_err(|_| "Could not read API response".to_string())?;
+        if !status.is_success() || (require_ok && status != reqwest::StatusCode::OK) {
+            return Err(outcome);
+        }
+        if bytes.len() as u64 > MAX_BODY {
+            return Err("API response exceeds 8 MiB".into());
+        }
+        Ok(bytes)
+    }
+
     fn list<T: DeserializeOwned, Key: Eq + std::hash::Hash>(
         &self,
         path: &str,
@@ -250,74 +413,7 @@ impl Api {
             url.query_pairs_mut()
                 .append_pair("limit", &PAGE_SIZE.to_string())
                 .append_pair("offset", &offset.to_string());
-            // The URL has no user info; only our own numeric query parameters are logged.
-            let secret = self
-                .key
-                .to_str()
-                .unwrap_or_default()
-                .trim_start_matches("APIKey ");
-            let target = format!(
-                "{}{}?limit={PAGE_SIZE}&offset={offset}",
-                url.origin().ascii_serialization(),
-                url.path()
-            )
-            .replace(secret, "[redacted]");
-            let started = Instant::now();
-            let response = self
-                .client
-                .get(url)
-                .header(AUTHORIZATION, self.key.clone())
-                .header("Accept", "application/json")
-                .send()
-                .map_err(|e| {
-                    let error = if e.is_timeout() {
-                        "Request timed out"
-                    } else {
-                        "Could not reach API (network or TLS error)"
-                    };
-                    self.log_request(None, error.into(), target.clone(), started.elapsed(), None);
-                    error.to_string()
-                })?;
-            let status = response.status();
-            if status != reqwest::StatusCode::OK {
-                self.unexpected_status.store(true, Ordering::Relaxed);
-            }
-            let header_id = response
-                .headers()
-                .get("x-request-id")
-                .and_then(|s| s.to_str().ok())
-                .map(str::to_owned);
-            let mut bytes = Vec::new();
-            let read = response.take(MAX_BODY + 1).read_to_end(&mut bytes);
-            let id = (!status.is_success())
-                .then(|| {
-                    serde_json::from_slice::<Problem>(&bytes)
-                        .ok()
-                        .and_then(|e| e.request_id)
-                })
-                .flatten()
-                .or(header_id)
-                .filter(|id| {
-                    !id.is_empty()
-                        && id.len() <= 96
-                        && !id.contains(secret)
-                        && id
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-                });
-            let http = format!("HTTP {}", status.as_u16());
-            let outcome = match &id {
-                Some(id) => format!("{http} · request_id {id}"),
-                None => http.clone(),
-            };
-            self.log_request(Some(status.as_u16()), http, target, started.elapsed(), id);
-            read.map_err(|_| "Could not read API response".to_string())?;
-            if !status.is_success() {
-                return Err(outcome);
-            }
-            if bytes.len() as u64 > MAX_BODY {
-                return Err("API response exceeds 8 MiB".into());
-            }
+            let bytes = self.get_bytes(url, false)?;
             let page: Page<T> = serde_json::from_slice(&bytes)
                 .map_err(|_| "Unexpected API response: expected a results page".to_string())?;
             if page.results.is_empty() {
@@ -404,6 +500,7 @@ mod tests {
             r#"{"request_id":"test-404","detail":"private-response-content"}"#,
         )]);
         let client = Api::new_inner(&format!("{url}/cloud"), "synthetic-test-key", true).unwrap();
+        assert_eq!(client.origin(), url);
         assert_eq!(
             client.clone().projects().err().unwrap(),
             "HTTP 404 · request_id test-404"
@@ -413,10 +510,7 @@ mod tests {
         let entry = &logs[0];
         assert_eq!(entry.outcome, "HTTP 404");
         assert_eq!(entry.status, Some(404));
-        assert_eq!(
-            entry.uri,
-            format!("{url}/cloud/v1/projects?limit=100&offset=0")
-        );
+        assert_eq!(entry.uri, "cloud/v1/projects?limit=100&offset=0");
         assert_eq!(entry.request_id.as_deref(), Some("test-404"));
         let rendered = format!("{entry:?}");
         assert!(
@@ -537,6 +631,49 @@ mod tests {
                 && message.contains("req-403")
                 && !message.contains("sensitive")
         );
+        task.join().unwrap();
+    }
+
+    #[test]
+    fn single_resource_get_retains_only_supported_detail_fields() {
+        let (url, task) = mock(vec![
+            (
+                "/cloud/v1/projects/7/instances/vm-1",
+                200,
+                r#"{"id":"vm-1","name":"VM","flavor_name":"g3","data_volume_ids":["volume-1"],"user_data":"private","interfaces":[{"ip_assignments":[{"ip_address":"192.0.2.8","floating_ip":{"ip_address":"203.0.113.9"}}]}]}"#,
+            ),
+            (
+                "/cloud/v1/projects/7/baremetal/servers/bm-1",
+                200,
+                r#"{"id":"bm-1","flavor_name":"bm3","image_id":"test-image","status":"active"}"#,
+            ),
+        ]);
+        let client = Api::new_inner(&url, "synthetic-test-key", true).unwrap();
+        let vm = client
+            .resource_details(&DetailKey {
+                project_id: 7,
+                kind: Kind::Vm,
+                id: "vm-1".into(),
+            })
+            .unwrap();
+        assert_eq!(vm.flavor, "g3");
+        assert_eq!(vm.data_volumes, 1);
+        assert_eq!(vm.ips, ["192.0.2.8"]);
+        assert_eq!(vm.public_ips, ["203.0.113.9"]);
+        let bm = client
+            .resource_details(&DetailKey {
+                project_id: 7,
+                kind: Kind::BareMetal,
+                id: "bm-1".into(),
+            })
+            .unwrap();
+        assert_eq!(bm.flavor, "bm3");
+        assert_eq!(bm.image_id, "test-image");
+        assert_eq!(bm.status, "ACTIVE");
+        assert!(client
+            .request_logs()
+            .iter()
+            .all(|log| !log.uri.contains('?')));
         task.join().unwrap();
     }
 

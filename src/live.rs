@@ -1,16 +1,18 @@
 use crate::{
     api::Api,
-    app::{App, Kind, Project, Resource},
+    app::{App, DetailKey, DetailView, Kind, Project, Resource, ResourceDetails},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::mpsc::{self, Receiver, Sender},
     thread,
+    time::{Duration, Instant},
 };
 
 enum Update {
     Projects(Result<Vec<Project>, String>),
     Regions(Result<HashMap<u64, String>, String>),
+    Detail(DetailKey, Result<Box<ResourceDetails>, String>),
     Resources {
         generation: u64,
         project_id: u64,
@@ -24,6 +26,7 @@ pub struct Live {
     tx: Sender<Update>,
     rx: Receiver<Update>,
     generation: u64,
+    detail_gate: DetailGate,
 }
 
 impl Live {
@@ -34,6 +37,7 @@ impl Live {
             tx,
             rx,
             generation: 0,
+            detail_gate: DetailGate::default(),
         }
     }
 
@@ -65,6 +69,7 @@ impl Live {
         app.project_loading = true;
         app.project_error = None;
         app.project_picker = None;
+        app.close_detail();
         app.resources.clear();
         app.loading = [false; 2];
         app.errors = [None, None];
@@ -86,7 +91,7 @@ impl Live {
         self.generation = self.generation.wrapping_add(1);
         app.resources.clear();
         app.index = 0;
-        app.detail = false;
+        app.close_detail();
         if new_batch {
             self.begin_batch(app);
             if app.regions_error {
@@ -111,12 +116,45 @@ impl Live {
         }
     }
 
+    pub fn load_detail(&mut self, app: &mut App) {
+        let Some(key) = app.selected().map(DetailKey::from) else {
+            return;
+        };
+        if !self.detail_gate.try_start(&key, Instant::now()) {
+            return;
+        }
+        let previous = app.detail_view.take().filter(|view| view.key == key);
+        if previous.is_none() {
+            app.detail_scroll = 0;
+        }
+        app.detail = true;
+        app.detail_requests_active = true;
+        app.detail_view = Some(DetailView {
+            key: key.clone(),
+            payload: previous.and_then(|view| view.payload),
+            loading: true,
+            error: None,
+        });
+        let tx = self.tx.clone();
+        let mut api = self.api.clone();
+        api.begin_batch(); // Log through the same journal, but not the inventory status flag.
+        thread::spawn(move || {
+            let result = api.resource_details(&key).map(Box::new);
+            let _ = tx.send(Update::Detail(key, result));
+        });
+    }
+
     pub fn poll(&mut self, app: &mut App) {
         if app.show_logs {
             app.request_logs = self.api.request_logs();
         }
         while let Ok(update) = self.rx.try_recv() {
             match update {
+                Update::Detail(key, result) => {
+                    self.detail_gate.finish(&key);
+                    app.detail_requests_active = !self.detail_gate.in_flight.is_empty();
+                    apply_detail(app, &key, result.map(|data| *data));
+                }
                 Update::Regions(result) => {
                     app.regions_loading = false;
                     match result {
@@ -133,7 +171,7 @@ impl Live {
                                 projects.iter().position(|p| Some(p.id) == old).unwrap_or(0);
                             app.projects = projects;
                             app.project = index;
-                            app.detail = false;
+                            app.close_detail();
                             if app.current_project().map(|p| p.id) != old {
                                 app.query.clear();
                             }
@@ -153,6 +191,47 @@ impl Live {
             }
         }
         app.api_unexpected_status = self.api.has_unexpected_status();
+    }
+}
+
+#[derive(Default)]
+struct DetailGate {
+    last_started: Option<Instant>,
+    in_flight: HashSet<DetailKey>,
+}
+
+impl DetailGate {
+    fn try_start(&mut self, key: &DetailKey, now: Instant) -> bool {
+        if self.in_flight.contains(key)
+            || self
+                .last_started
+                .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
+        {
+            return false;
+        }
+        self.last_started = Some(now);
+        self.in_flight.insert(key.clone());
+        true
+    }
+
+    fn finish(&mut self, key: &DetailKey) {
+        self.in_flight.remove(key);
+    }
+}
+
+fn apply_detail(app: &mut App, key: &DetailKey, result: Result<ResourceDetails, String>) {
+    if !app.detail || !app.selected().is_some_and(|row| key.matches(row)) {
+        return;
+    }
+    if let Some(view) = app.detail_view.as_mut().filter(|view| &view.key == key) {
+        view.loading = false;
+        match result {
+            Ok(data) => {
+                view.payload = Some(data);
+                view.error = None;
+            }
+            Err(error) => view.error = Some(error),
+        }
     }
 }
 
@@ -183,6 +262,54 @@ fn accept_resources(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn response_for_an_unselected_resource_cannot_replace_the_current_card() {
+        let mut app = App {
+            live: true,
+            detail: true,
+            ..App::default()
+        };
+        let old = DetailKey::from(app.selected().unwrap());
+        app.index = 1;
+        let current = DetailKey::from(app.selected().unwrap());
+        app.detail_view = Some(DetailView {
+            key: current,
+            payload: None,
+            loading: true,
+            error: None,
+        });
+
+        apply_detail(&mut app, &old, Err("stale response".into()));
+        let current = app.active_detail().unwrap();
+        assert!(current.loading && current.error.is_none());
+    }
+
+    #[test]
+    fn detail_gate_discards_bursts_and_in_flight_duplicates() {
+        let now = Instant::now();
+        let a = DetailKey {
+            kind: Kind::Vm,
+            project_id: 1,
+            id: "vm-a".into(),
+        };
+        let b = DetailKey {
+            kind: Kind::BareMetal,
+            project_id: 1,
+            id: "bm-b".into(),
+        };
+        let mut gate = DetailGate::default();
+        assert!(gate.try_start(&a, now));
+        for ms in 1..1000 {
+            assert!(!gate.try_start(&a, now + Duration::from_millis(ms)));
+        }
+        assert!(!gate.try_start(&b, now + Duration::from_millis(999)));
+        assert!(!gate.try_start(&a, now + Duration::from_secs(1)));
+        assert!(gate.try_start(&b, now + Duration::from_secs(1)));
+        gate.finish(&a);
+        assert!(!gate.try_start(&a, now + Duration::from_millis(1999)));
+        assert!(gate.try_start(&a, now + Duration::from_secs(2)));
+    }
+
     #[test]
     fn late_response_is_dropped_and_tab_errors_stay_independent() {
         let mut app = App::live();

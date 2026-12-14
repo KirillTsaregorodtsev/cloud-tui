@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use cloud_tui::{
     api::{Api, RequestLog},
-    app::{Action, App, Kind},
+    app::{Action, App, DetailView, Kind, Resource},
     live::Live,
     options::{self, Launch},
 };
@@ -29,10 +29,12 @@ fn main() -> io::Result<()> {
             return Ok(());
         }
         Launch::Demo => (App::default(), None),
-        Launch::Live { base, key } => (
-            App::live(),
-            Some(Live::new(Api::new(&base, &key).map_err(io::Error::other)?)),
-        ),
+        Launch::Live { base, key } => {
+            let api = Api::new(&base, &key).map_err(io::Error::other)?;
+            let mut app = App::live();
+            app.api_origin = Some(api.origin());
+            (app, Some(Live::new(api)))
+        }
     };
     if let Some(live) = &mut live {
         live.load_projects(&mut app);
@@ -62,6 +64,11 @@ fn main() -> io::Result<()> {
                             "Copied full ID"
                         } else {
                             "Clipboard unavailable; full ID is in Details"
+                        }
+                    }
+                    Action::LoadDetail => {
+                        if let Some(live) = &mut live {
+                            live.load_detail(&mut app);
                         }
                     }
                     Action::LoadResources => {
@@ -112,6 +119,11 @@ fn copy(id: &str) -> io::Result<()> {
 }
 
 fn draw(frame: &mut Frame, app: &App, elapsed: Duration) {
+    draw_content(frame, app, elapsed);
+    app.theme.apply(frame.buffer_mut());
+}
+
+fn draw_content(frame: &mut Frame, app: &App, elapsed: Duration) {
     let area = frame.area();
     if area.height < 10 || area.width < 42 {
         frame.render_widget(
@@ -121,8 +133,79 @@ fn draw(frame: &mut Frame, app: &App, elapsed: Duration) {
         return;
     }
 
+    let selected = app.current_project();
+    let mut title = vec![" G ".black().on_cyan().bold(), " CLOUD TUI ".cyan().bold()];
+    if app.live {
+        let client = selected
+            .and_then(|p| p.client_id)
+            .map_or_else(|| "—".to_owned(), |id| id.to_string());
+        title.extend([format!("(cid: {client}) ").cyan(), "LIVE".green().bold()]);
+    } else {
+        title.push("MOCK DATA".yellow().bold());
+    }
+    let mut title = Line::from(title);
+    let project = selected.map_or_else(
+        || "Project(pid: —): — [p]".into(),
+        |p| format!("Project(pid: {}): {} [p]", p.id, p.name),
+    );
+    let project = Line::from(project);
+
+    let api_color = if !app.live {
+        Color::DarkGray
+    } else if app.api_unexpected_status
+        || app.project_error.is_some()
+        || app.regions_error
+        || app.active_detail().is_some_and(|view| view.error.is_some())
+        || app.errors.iter().any(Option::is_some)
+    {
+        Color::Red
+    } else if app.project_loading
+        || app.regions_loading
+        || app.detail_requests_active
+        || app.loading.iter().any(|&loading| loading)
+    {
+        Color::Yellow
+    } else {
+        Color::LightGreen
+    };
+    let lit = (elapsed.as_millis() / 600) & 1 == 0;
+    let mut indicators = Line::from(vec![
+        "TUI ".dark_gray(),
+        if lit {
+            "●".light_green().bold()
+        } else {
+            "○".green()
+        },
+        " API ".dark_gray(),
+        "●".fg(api_color).bold(),
+        " ".into(),
+    ]);
+
+    let width = usize::from(area.width);
+    let origin = app
+        .api_origin
+        .as_deref()
+        .map(|host| Line::from(host.cyan()));
+    let inline_origin = origin
+        .as_ref()
+        .is_some_and(|line| title.width() + 2 + line.width() + 3 + indicators.width() <= width);
+    let lower_origin = if inline_origin {
+        indicators.spans.splice(
+            0..0,
+            [origin.as_ref().unwrap().spans[0].clone(), " · ".dark_gray()],
+        );
+        None
+    } else {
+        origin
+    };
+    let inline_project = title.width() + 2 + project.width() + 2 + indicators.width() <= width;
+    let origin_on_third = !inline_project
+        && lower_origin
+            .as_ref()
+            .is_some_and(|line| project.width() + 2 + line.width() > width && area.height >= 11);
+
     let [header, tabs, body, search, footer] = Layout::vertical([
-        Constraint::Length(2),
+        Constraint::Length(if origin_on_third { 3 } else { 2 }),
         Constraint::Length(1),
         Constraint::Min(3),
         Constraint::Length(1),
@@ -130,63 +213,52 @@ fn draw(frame: &mut Frame, app: &App, elapsed: Duration) {
     ])
     .areas(area);
 
-    let [title, heartbeat] =
-        Layout::horizontal([Constraint::Min(1), Constraint::Length(12)]).areas(header);
-    let lit = (elapsed.as_millis() / 600) & 1 == 0;
-    let api_color = if !app.live {
-        Color::DarkGray
-    } else if app.api_unexpected_status
-        || app.project_error.is_some()
-        || app.regions_error
-        || app.errors.iter().any(Option::is_some)
-    {
-        Color::Red
-    } else if app.project_loading
-        || app.regions_loading
-        || app.loading.iter().any(|&loading| loading)
-    {
-        Color::Yellow
-    } else {
-        Color::LightGreen
+    let top = Rect::new(header.x, header.y, header.width, 1);
+    let bot = Rect::new(header.x, header.y + 1, header.width, 1);
+    let left = Rect {
+        width: header.width.saturating_sub(indicators.width() as u16),
+        ..top
     };
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            "UI ".dark_gray(),
-            if lit {
-                "●".light_green().bold()
-            } else {
-                "○".green()
-            },
-            " API ".dark_gray(),
-            "●".fg(api_color).bold(),
-            " ".into(),
-        ]))
-        .right_aligned(),
-        heartbeat,
-    );
-    let selected_project = app.current_project();
-    let mut title_spans = vec![" G ".black().on_cyan().bold(), " CLOUD TUI ".cyan().bold()];
-    if app.live {
-        let client = selected_project
-            .and_then(|p| p.client_id)
-            .map_or_else(|| "—".to_owned(), |id| id.to_string());
-        title_spans.extend([format!("(cid: {client}) ").cyan(), "LIVE".green().bold()]);
+    if inline_project {
+        title.spans.extend(["  ".into(), project.spans[0].clone()]);
     } else {
-        title_spans.push("MOCK DATA".yellow().bold());
-    }
-    let project = selected_project.map_or_else(
-        || "Project: — [p]".into(),
-        |p| format!("Project: {}({}) [p]", p.name, p.id),
-    );
-    let mut title_line = Line::from(title_spans);
-    let lines =
-        if title_line.width() + Line::from(project.as_str()).width() + 2 <= title.width as usize {
-            title_line.spans.extend(["  ".into(), Span::raw(project)]);
-            vec![title_line]
+        let width = if origin_on_third {
+            bot.width
         } else {
-            vec![title_line, Line::from(project)]
+            bot.width.saturating_sub(
+                lower_origin
+                    .as_ref()
+                    .map_or(0, |line| line.width() as u16 + 1),
+            )
         };
-    frame.render_widget(Paragraph::new(lines), title);
+        frame.render_widget(Paragraph::new(project), Rect { width, ..bot });
+    }
+    frame.render_widget(Paragraph::new(title), left);
+    let right = Rect {
+        x: left.x + left.width,
+        width: top.width - left.width,
+        ..top
+    };
+    frame.render_widget(Paragraph::new(indicators).right_aligned(), right);
+    if let Some(origin) = lower_origin {
+        let row = if origin_on_third {
+            Rect {
+                y: bot.y + 1,
+                ..bot
+            }
+        } else {
+            bot
+        };
+        let width = (origin.width() as u16).min(row.width);
+        frame.render_widget(
+            Paragraph::new(origin),
+            Rect {
+                width,
+                x: row.x + row.width - width,
+                ..row
+            },
+        );
+    }
 
     let rows = app.visible();
     frame.render_widget(
@@ -266,7 +338,7 @@ fn draw(frame: &mut Frame, app: &App, elapsed: Duration) {
             let mut headers = vec!["NAME", "REGION"];
             if wide {
                 widths.push(Constraint::Length(13));
-                headers.push("KEYSTONE NAME");
+                headers.push("KEYSTONE");
             }
             widths.push(Constraint::Length(if wide { 11 } else { 13 }));
             headers.push("STATUS");
@@ -306,7 +378,9 @@ fn draw(frame: &mut Frame, app: &App, elapsed: Duration) {
     }
 
     if let Some(side) = side {
+        let view = app.active_detail();
         let text = match app.selected() {
+            Some(r) if app.live && app.detail => detail_lines(app, r, view),
             Some(r) => vec![
                 Line::from(r.name.as_ref().cyan().bold()),
                 Line::default(),
@@ -330,21 +404,31 @@ fn draw(frame: &mut Frame, app: &App, elapsed: Duration) {
                     if app.detail {
                         "Esc closes details"
                     } else {
-                        "Enter shows the full ID"
+                        if app.live {
+                            "Enter loads details"
+                        } else {
+                            "Enter shows the full ID"
+                        }
                     }
                     .dark_gray(),
                 ),
             ],
             None => vec![Line::from("No selected resource").dark_gray()],
         };
+        let scroll = app.detail_scroll.min(text.len().saturating_sub(1) as u16);
         frame.render_widget(
-            Paragraph::new(text).wrap(Wrap { trim: true }).block(
-                Block::default().borders(Borders::ALL).title(if app.detail {
-                    " Details "
+            Paragraph::new(text)
+                .wrap(Wrap { trim: true })
+                .scroll((scroll, 0))
+                .block(Block::default().borders(Borders::ALL).title(if app.detail {
+                    if app.live {
+                        " Details · Enter refresh "
+                    } else {
+                        " Details "
+                    }
                 } else {
                     " Selection "
-                }),
-            ),
+                })),
             side,
         );
     }
@@ -379,18 +463,25 @@ fn draw(frame: &mut Frame, app: &App, elapsed: Duration) {
         " ↑↓ Select project   Enter Confirm   Esc Cancel"
     } else if app.searching {
         " Enter Apply  Esc Clear"
+    } else if app.live && app.detail {
+        " Enter Refresh details   PgUp/PgDn Scroll   Esc Close   q Quit"
     } else if area.width < 85 {
-        " ↑↓ 1/2 / p Enter y   r Refresh l Logs q"
+        " ↑↓ 1/2 / p Enter y   r Refresh l Logs t q"
     } else {
-        " ↑↓ Select   Enter Details   y Copy ID   p Project   r Refresh   l Logs   q Quit"
+        " ↑↓ Select   Enter Details   y Copy ID   p Project   r Refresh   l Logs   t Theme   q Quit"
     };
     frame.render_widget(
         Paragraph::new(vec![
-            if app.regions_error && app.notice.is_empty() {
-                Line::from("Region names unavailable · r Retry · l Logs".yellow())
-            } else {
-                Line::from(app.notice.green())
-            },
+            Line::from(vec![
+                format!(" Theme: {}", app.theme.name()).gray(),
+                if app.regions_error && app.notice.is_empty() {
+                    " · Region names unavailable · r Retry".yellow()
+                } else if app.notice.is_empty() {
+                    "".into()
+                } else {
+                    format!(" · {}", app.notice).green()
+                },
+            ]),
             Line::from(keys.gray()),
         ]),
         footer,
@@ -436,6 +527,92 @@ fn draw(frame: &mut Frame, app: &App, elapsed: Duration) {
             &mut ListState::default().with_selected(Some(index)),
         );
     }
+}
+
+fn detail_lines<'a>(
+    app: &'a App,
+    row: &'a Resource,
+    view: Option<&'a DetailView>,
+) -> Vec<Line<'a>> {
+    let data = view.and_then(|v| v.payload.as_ref());
+    let name = data.map_or(row.name.as_ref(), |d| &d.name);
+    let status = data.map_or(row.status.as_ref(), |d| &d.status);
+    let mut lines = vec![Line::from(vec![
+        name.cyan().bold(),
+        "  ".into(),
+        status.fg(status_color(status)).bold(),
+    ])];
+    if let Some(view) = view {
+        if view.loading {
+            lines.push(Line::from(
+                if data.is_some() {
+                    "Refreshing details…"
+                } else {
+                    "Loading details…"
+                }
+                .yellow(),
+            ));
+        }
+        if let Some(error) = &view.error {
+            lines.push(Line::from(error.as_str().light_red()));
+        }
+    }
+    let field = |name: &'static str, value: String| Line::from(vec![name.gray(), Span::raw(value)]);
+    let region_id = data.and_then(|d| d.region_id);
+    let region = region_id.map_or_else(|| row.region.to_string(), |id| id.to_string());
+    let keystone = region_id
+        .and_then(|id| app.region_names.get(&id))
+        .map_or_else(
+            || {
+                if region == row.region {
+                    app.keystone_name(row)
+                } else {
+                    "—"
+                }
+            },
+            String::as_str,
+        );
+    lines.extend([
+        field("ID       ", row.id.to_string()),
+        field("Region   ", format!("{region} · {keystone}")),
+    ]);
+    if let Some(data) = data {
+        lines.extend([
+            field("Flavor   ", data.flavor.clone()),
+            field("Created  ", data.created_at.clone()),
+            field("Updated  ", data.updated_at.clone()),
+            Line::default(),
+            Line::from("NETWORK".cyan().bold()),
+            field("Ports    ", data.ports.to_string()),
+            field(
+                "IPs      ",
+                if data.ips.is_empty() {
+                    "—".into()
+                } else {
+                    data.ips.join(", ")
+                },
+            ),
+            field(
+                "Floating ",
+                if data.public_ips.is_empty() {
+                    "—".into()
+                } else {
+                    data.public_ips.join(", ")
+                },
+            ),
+            Line::default(),
+            Line::from("STORAGE".cyan().bold()),
+            field("Image    ", data.image_id.clone()),
+        ]);
+        if row.kind == Kind::Vm {
+            lines.push(field("Boot vol ", data.boot_volume_id.clone()));
+            lines.push(field("Data vols", format!(" {}", data.data_volumes)));
+        }
+    } else {
+        lines.push(field("IP       ", row.ip.to_string()));
+        lines.push(field("Created  ", row.created_at.to_string()));
+    }
+    lines
 }
 
 fn request_log_line(entry: &RequestLog) -> Line<'_> {
@@ -516,18 +693,39 @@ mod tests {
     }
 
     #[test]
+    fn t_cycles_themes_without_touching_filter_or_project() {
+        let mut app = App::default();
+        for name in ["Terminal", "Nord", "Dracula", "Terminal"] {
+            let rows = lines(&app, Duration::ZERO, 100, 22);
+            assert!(rows[20].contains(&format!("Theme: {name}")));
+            assert!(rows[21].contains("t Theme"));
+            assert_eq!(app.project, 0);
+            app.apply(KeyCode::Char('t'));
+        }
+        app.apply(KeyCode::Char('/'));
+        app.apply(KeyCode::Char('t'));
+        assert_eq!(app.query, "t");
+        assert!(lines(&app, Duration::ZERO, 100, 22)[20].contains("Theme: Nord"));
+    }
+
+    #[test]
     fn header_shows_project_id_and_updates_client_id_on_project_switch() {
         let mut app = App {
             live: true,
             ..App::default()
         };
+        app.api_origin = Some("https://example.org:8443".into());
         let first = lines(&app, Duration::ZERO, 120, 22);
         assert!(first[0].contains("CLOUD TUI (cid: 101) LIVE"));
-        assert!(first[0].contains("Project: qa-sandbox(0) [p]"));
+        assert!(first[0].contains("Project(pid: 0): qa-sandbox [p]"));
+        assert!(first[0].contains("https://example.org:8443 · TUI ● API ●"));
         app.project = 1;
         let second = lines(&app, Duration::ZERO, 70, 22);
         assert!(second[0].contains("CLOUD TUI (cid: 102) LIVE"));
-        assert!(second[1].contains("Project: integration-lab(1) [p]"));
+        assert!(second[1].contains("Project(pid: 1): integration-lab [p]"));
+        assert!(second[..3]
+            .iter()
+            .any(|row| row.contains("https://example.org:8443")));
     }
 
     #[test]
@@ -535,7 +733,7 @@ mod tests {
         for width in [68, 80, 100, 120] {
             let rows = lines(&App::default(), Duration::ZERO, width, 22);
             let header = rows.iter().find(|r| r.contains("REGION")).unwrap();
-            let columns = ["REGION", "KEYSTONE NAME", "STATUS", "CREATED AT"];
+            let columns = ["REGION", "KEYSTONE", "STATUS", "CREATED AT"];
             let offsets: Vec<_> = columns.iter().map(|c| header.find(c).unwrap()).collect();
             assert!(offsets.windows(2).all(|w| w[0] < w[1]));
             assert!(rows
@@ -548,7 +746,7 @@ mod tests {
     fn log_line_orders_fields_and_colors_status_and_uri() {
         let mut entry = RequestLog {
             time_utc: "15:44:33".into(),
-            uri: "https://example.org/cloud/v1/projects?limit=100".into(),
+            uri: "cloud/v1/projects?limit=100".into(),
             status: Some(404),
             outcome: "HTTP 404".into(),
             elapsed_ms: 555,
@@ -558,7 +756,7 @@ mod tests {
         let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(
             plain,
-            "15:44:33 · GET HTTP 404 · https://example.org/cloud/v1/projects?limit=100 · 555 ms · request_id sample-id"
+            "15:44:33 · GET HTTP 404 · cloud/v1/projects?limit=100 · 555 ms · request_id sample-id"
         );
         assert_eq!(line.spans[3].style.fg, Some(Color::Rgb(255, 156, 73)));
         assert_eq!(line.spans[7].style.fg, Some(Color::LightMagenta));

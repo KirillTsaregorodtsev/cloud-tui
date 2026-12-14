@@ -1,4 +1,4 @@
-use crate::api::RequestLog;
+use crate::{api::RequestLog, theme::Theme};
 use crossterm::event::KeyCode;
 use std::{borrow::Cow, collections::HashMap};
 
@@ -10,7 +10,7 @@ pub struct Project {
     pub name: String,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum Kind {
     #[default]
     Vm,
@@ -27,6 +27,51 @@ pub struct Resource {
     pub created_at: Cow<'static, str>,
     pub id: Cow<'static, str>,
     pub ip: Cow<'static, str>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct DetailKey {
+    pub kind: Kind,
+    pub project_id: u64,
+    pub id: String,
+}
+
+impl DetailKey {
+    pub fn matches(&self, row: &Resource) -> bool {
+        self.kind == row.kind && self.project_id == row.project_id && self.id == row.id
+    }
+}
+
+impl From<&Resource> for DetailKey {
+    fn from(row: &Resource) -> Self {
+        Self {
+            kind: row.kind,
+            project_id: row.project_id,
+            id: row.id.to_string(),
+        }
+    }
+}
+
+pub struct ResourceDetails {
+    pub name: String,
+    pub status: String,
+    pub region_id: Option<u64>,
+    pub flavor: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub image_id: String,
+    pub boot_volume_id: String,
+    pub data_volumes: usize,
+    pub ports: usize,
+    pub ips: Vec<String>,
+    pub public_ips: Vec<String>,
+}
+
+pub struct DetailView {
+    pub key: DetailKey,
+    pub payload: Option<ResourceDetails>,
+    pub loading: bool,
+    pub error: Option<String>,
 }
 
 macro_rules! demo {
@@ -77,10 +122,13 @@ pub enum Action {
     Quit,
     Copy(String),
     LoadResources,
+    LoadDetail,
     ReloadProjects,
 }
 
 pub struct App {
+    pub theme: Theme,
+    pub api_origin: Option<String>,
     pub kind: Kind,
     pub live: bool,
     pub projects: Vec<Project>,
@@ -99,6 +147,9 @@ pub struct App {
     pub query: String,
     pub searching: bool,
     pub detail: bool,
+    pub detail_view: Option<DetailView>,
+    pub detail_scroll: u16,
+    pub detail_requests_active: bool,
     pub show_logs: bool,
     pub request_logs: Vec<RequestLog>,
     pub notice: &'static str,
@@ -132,6 +183,8 @@ impl App {
     pub fn live() -> Self {
         Self {
             live: true,
+            theme: Theme::default(),
+            api_origin: None,
             projects: vec![],
             resources: vec![],
             project_loading: false,
@@ -149,6 +202,9 @@ impl App {
             query: String::new(),
             searching: false,
             detail: false,
+            detail_view: None,
+            detail_scroll: 0,
+            detail_requests_active: false,
             show_logs: false,
             request_logs: vec![],
             notice: "",
@@ -213,10 +269,23 @@ impl App {
         self.visible().get(self.index).copied()
     }
 
+    pub fn close_detail(&mut self) {
+        self.detail = false;
+        self.detail_view = None;
+        self.detail_scroll = 0;
+    }
+
+    pub fn active_detail(&self) -> Option<&DetailView> {
+        let resource = self.selected()?;
+        self.detail_view
+            .as_ref()
+            .filter(|view| self.detail && view.key.matches(resource))
+    }
+
     fn select_kind(&mut self, kind: Kind) {
         self.kind = kind;
         self.index = 0;
-        self.detail = false;
+        self.close_detail();
     }
 
     pub fn apply(&mut self, key: KeyCode) -> Action {
@@ -236,7 +305,7 @@ impl App {
                         self.project = index;
                         self.index = 0;
                         self.query.clear();
-                        self.detail = false;
+                        self.close_detail();
                         self.project_picker = None;
                         return if self.live {
                             Action::LoadResources
@@ -273,7 +342,11 @@ impl App {
         match key {
             KeyCode::Char('q') => return Action::Quit,
             KeyCode::Char('l') => self.show_logs = !self.show_logs,
-            KeyCode::Char('/') => self.searching = true,
+            KeyCode::Char('t') => self.theme = self.theme.next(),
+            KeyCode::Char('/') => {
+                self.close_detail();
+                self.searching = true;
+            }
             KeyCode::Char('1') => self.select_kind(Kind::Vm),
             KeyCode::Char('2') => self.select_kind(Kind::BareMetal),
             KeyCode::Tab => self.select_kind(if self.kind == Kind::Vm {
@@ -284,12 +357,29 @@ impl App {
             KeyCode::Char('p') if !self.projects.is_empty() && !self.project_loading => {
                 self.project_picker = Some(self.project)
             }
-            KeyCode::Up | KeyCode::Char('k') => self.index = self.index.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.index = (self.index + 1).min(self.visible().len().saturating_sub(1))
+            KeyCode::Up | KeyCode::Char('k') => {
+                let next = self.index.saturating_sub(1);
+                if self.index != next {
+                    self.close_detail();
+                    self.index = next;
+                }
             }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let next = (self.index + 1).min(self.visible().len().saturating_sub(1));
+                if self.index != next {
+                    self.close_detail();
+                    self.index = next;
+                }
+            }
+            KeyCode::PageUp if self.detail => {
+                self.detail_scroll = self.detail_scroll.saturating_sub(4)
+            }
+            KeyCode::PageDown if self.detail => {
+                self.detail_scroll = self.detail_scroll.saturating_add(4).min(32)
+            }
+            KeyCode::Enter if self.selected().is_some() && self.live => return Action::LoadDetail,
             KeyCode::Enter if self.selected().is_some() => self.detail = !self.detail,
-            KeyCode::Esc if self.detail => self.detail = false,
+            KeyCode::Esc if self.detail => self.close_detail(),
             KeyCode::Esc => {
                 self.query.clear();
                 self.index = 0;

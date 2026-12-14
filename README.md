@@ -1,6 +1,6 @@
 # Cloud TUI
 
-A small read-only terminal UI for Gcore Cloud. It starts with **synthetic** data and no network requests. Opt in to live lists with `--live`. The blinking `UI` dot shows local UI activity. The separate `API` dot is gray
+A small read-only terminal UI for Gcore Cloud. It starts with **synthetic** data and no network requests. Opt in to live lists with `--live`. The blinking `TUI` dot shows local UI activity. The separate `API` dot is gray
 in the offline demo, yellow while requests are pending, green when the current
 load or refresh completes with all HTTP 200 responses, and red on an error.
 Red takes priority over pending. No extra health-check requests are sent.
@@ -112,8 +112,21 @@ the region columns show the API region ID and its Keystone name from the region 
 when available. Blank or unavailable fields are shown as a dash. The client does
 not follow HTTP redirects, and does not fall back to demo data in live mode.
 
+Press `t` to cycle the theme for the current session: Terminal (default),
+[Nord](https://www.nordtheme.com/docs/colors-and-palettes/), and
+[Dracula](https://draculatheme.com/contribute). HTTP status and API light colors
+retain their meaning across all themes.
+
 Press `l` (Logs, next to Refresh) to toggle the HTTP panel above the filter.
 It shows completed requests, newest first: UTC time (HH:MM:SS), method and
-colored status (or network error), request URI, duration, and request ID.
+colored status (or network error), request URI starting at `cloud/`, duration,
+and request ID. The API origin appears next to the header indicators.
 Logs stay in memory; no header values
 other than validated request IDs, credentials, or response bodies are shown.
+
+Select a resource and press **Enter** to load its detailed card in live mode.
+Press Enter again to refresh, Page Up/Down to scroll, or Esc to return to the
+summary. A refresh keeps the last successful details if the request fails.
+The UI starts at most one detail GET per second across both tabs and silently
+drops duplicate presses while the selected resource's request is in flight.
+The API is read-only; resource payloads and credentials are not logged.
