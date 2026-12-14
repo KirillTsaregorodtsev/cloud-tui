@@ -1,0 +1,229 @@
+use crossterm::event::KeyCode;
+
+pub const PROJECTS: [&str; 2] = ["qa-sandbox", "integration-lab"];
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Kind {
+    #[default]
+    Vm,
+    BareMetal,
+}
+
+pub struct Resource {
+    pub kind: Kind,
+    pub project: &'static str,
+    pub name: &'static str,
+    pub region: &'static str,
+    pub status: &'static str,
+    pub id: &'static str,
+    pub ip: &'static str,
+}
+
+macro_rules! demo {
+    ($n:literal, $project:expr, $kind:ident, $name:literal, $region:literal, $status:literal, $ip:literal) => {
+        Resource {
+            kind: Kind::$kind,
+            project: PROJECTS[$project],
+            name: $name,
+            region: $region,
+            status: $status,
+            id: concat!("00000000-0000-4000-8000-0000000000", $n),
+            ip: $ip,
+        }
+    };
+}
+static RESOURCES: [Resource; 9] = [
+    demo!("01", 0, Vm, "demo-vm-01", "FRA", "ACTIVE", "192.0.2.11"),
+    demo!("02", 0, Vm, "demo-vm-02", "LUX", "BUILD", "—"),
+    demo!("03", 0, Vm, "demo-vm-03", "FRA", "ERROR", "—"),
+    demo!("04", 0, Vm, "demo-vm-04", "WAW", "SHUTOFF", "192.0.2.14"),
+    demo!(
+        "05",
+        0,
+        BareMetal,
+        "demo-bm-01",
+        "FRA",
+        "ACTIVE",
+        "198.51.100.21"
+    ),
+    demo!("06", 0, BareMetal, "demo-bm-02", "LUX", "PROVISIONING", "—"),
+    demo!("07", 1, Vm, "lab-vm-01", "FRA", "ACTIVE", "192.0.2.31"),
+    demo!("08", 1, Vm, "lab-vm-02", "WAW", "BUILD", "—"),
+    demo!(
+        "09",
+        1,
+        BareMetal,
+        "lab-bm-01",
+        "WAW",
+        "ACTIVE",
+        "198.51.100.41"
+    ),
+];
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Action {
+    None,
+    Quit,
+    Copy(&'static str),
+}
+
+#[derive(Default)]
+pub struct App {
+    pub kind: Kind,
+    pub project: usize,
+    pub index: usize,
+    pub query: String,
+    pub searching: bool,
+    pub detail: bool,
+    pub notice: &'static str,
+}
+
+impl App {
+    pub fn visible(&self) -> Vec<&'static Resource> {
+        let query = self.query.to_ascii_lowercase();
+        RESOURCES
+            .iter()
+            .filter(|r| {
+                r.project == PROJECTS[self.project]
+                    && r.kind == self.kind
+                    && [r.name, r.region, r.status, r.id, r.ip]
+                        .iter()
+                        .any(|s| s.to_ascii_lowercase().contains(&query))
+            })
+            .collect()
+    }
+
+    pub fn selected(&self) -> Option<&'static Resource> {
+        self.visible().get(self.index).copied()
+    }
+
+    fn select_kind(&mut self, kind: Kind) {
+        self.kind = kind;
+        self.index = 0;
+        self.detail = false;
+    }
+
+    pub fn apply(&mut self, key: KeyCode) -> Action {
+        self.notice = "";
+        if self.searching {
+            match key {
+                KeyCode::Esc => {
+                    self.searching = false;
+                    self.query.clear();
+                    self.index = 0;
+                }
+                KeyCode::Enter => self.searching = false,
+                KeyCode::Backspace => {
+                    self.query.pop();
+                    self.index = 0;
+                }
+                KeyCode::Char(c) => {
+                    self.query.push(c);
+                    self.index = 0;
+                }
+                _ => {}
+            }
+            return Action::None;
+        }
+        match key {
+            KeyCode::Char('q') => return Action::Quit,
+            KeyCode::Char('/') => self.searching = true,
+            KeyCode::Char('1') => self.select_kind(Kind::Vm),
+            KeyCode::Char('2') => self.select_kind(Kind::BareMetal),
+            KeyCode::Tab => self.select_kind(if self.kind == Kind::Vm {
+                Kind::BareMetal
+            } else {
+                Kind::Vm
+            }),
+            KeyCode::Char('p') => {
+                self.project = (self.project + 1) % PROJECTS.len();
+                self.index = 0;
+                self.detail = false;
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.index = self.index.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.index = (self.index + 1).min(self.visible().len().saturating_sub(1))
+            }
+            KeyCode::Enter if self.selected().is_some() => self.detail = !self.detail,
+            KeyCode::Esc if self.detail => self.detail = false,
+            KeyCode::Esc => {
+                self.query.clear();
+                self.index = 0;
+            }
+            KeyCode::Char('y') => {
+                if let Some(r) = self.selected() {
+                    return Action::Copy(r.id);
+                }
+            }
+            KeyCode::Char('r') => self.notice = "Demo refreshed (no API calls)",
+            _ => {}
+        }
+        Action::None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn starts_with_vm_across_regions() {
+        let app = App::default();
+        assert_eq!(
+            app.visible().iter().map(|x| x.region).collect::<Vec<_>>(),
+            ["FRA", "LUX", "FRA", "WAW"]
+        );
+    }
+
+    #[test]
+    fn filtering_matches_case_insensitively_and_empty_results_have_no_selection() {
+        let mut app = App::default();
+        app.apply(KeyCode::Down);
+        app.apply(KeyCode::Char('/'));
+        for c in "wAw".chars() {
+            app.apply(KeyCode::Char(c));
+        }
+        assert_eq!(app.selected().unwrap().region, "WAW");
+        app.apply(KeyCode::Char('x'));
+        assert!(app.selected().is_none());
+        app.apply(KeyCode::Esc);
+        assert_eq!(app.selected().unwrap().name, "demo-vm-01");
+    }
+
+    #[test]
+    fn tabs_and_project_changes_reset_the_selection() {
+        let mut app = App::default();
+        app.apply(KeyCode::Down);
+        app.apply(KeyCode::Char('2'));
+        assert_eq!(app.selected().unwrap().name, "demo-bm-01");
+        app.apply(KeyCode::Char('p'));
+        assert_eq!(app.selected().unwrap().project, PROJECTS[1]);
+        app.apply(KeyCode::Char('1'));
+        assert_eq!(app.selected().unwrap().name, "lab-vm-01");
+    }
+
+    #[test]
+    fn detail_mode_and_quit_are_separate() {
+        let mut app = App::default();
+        assert_eq!(app.apply(KeyCode::Enter), Action::None);
+        assert!(app.detail);
+        app.apply(KeyCode::Esc);
+        assert!(!app.detail);
+        assert_eq!(app.apply(KeyCode::Char('q')), Action::Quit);
+    }
+
+    #[test]
+    fn selection_is_bounded_and_copy_uses_the_selected_full_id() {
+        let mut app = App::default();
+        app.apply(KeyCode::Up);
+        assert_eq!(app.index, 0);
+        for _ in 0..9 {
+            app.apply(KeyCode::Down);
+        }
+        assert_eq!(app.index, 3);
+        assert_eq!(
+            app.apply(KeyCode::Char('y')),
+            Action::Copy("00000000-0000-4000-8000-000000000004")
+        );
+    }
+}
