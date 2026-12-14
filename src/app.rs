@@ -71,6 +71,7 @@ pub enum Action {
 pub struct App {
     pub kind: Kind,
     pub project: usize,
+    pub project_picker: Option<usize>,
     pub index: usize,
     pub query: String,
     pub searching: bool,
@@ -105,6 +106,28 @@ impl App {
 
     pub fn apply(&mut self, key: KeyCode) -> Action {
         self.notice = "";
+        if let Some(index) = self.project_picker {
+            match key {
+                KeyCode::Esc | KeyCode::Char('p') => self.project_picker = None,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.project_picker = Some(index.saturating_sub(1))
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.project_picker = Some((index + 1).min(PROJECTS.len() - 1))
+                }
+                KeyCode::Enter => {
+                    if self.project != index {
+                        self.project = index;
+                        self.index = 0;
+                        self.query.clear();
+                        self.detail = false;
+                    }
+                    self.project_picker = None;
+                }
+                _ => {}
+            }
+            return Action::None;
+        }
         if self.searching {
             match key {
                 KeyCode::Esc => {
@@ -135,11 +158,7 @@ impl App {
             } else {
                 Kind::Vm
             }),
-            KeyCode::Char('p') => {
-                self.project = (self.project + 1) % PROJECTS.len();
-                self.index = 0;
-                self.detail = false;
-            }
+            KeyCode::Char('p') => self.project_picker = Some(self.project),
             KeyCode::Up | KeyCode::Char('k') => self.index = self.index.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => {
                 self.index = (self.index + 1).min(self.visible().len().saturating_sub(1))
@@ -197,6 +216,8 @@ mod tests {
         app.apply(KeyCode::Char('2'));
         assert_eq!(app.selected().unwrap().name, "demo-bm-01");
         app.apply(KeyCode::Char('p'));
+        app.apply(KeyCode::Down);
+        app.apply(KeyCode::Enter);
         assert_eq!(app.selected().unwrap().project, PROJECTS[1]);
         app.apply(KeyCode::Char('1'));
         assert_eq!(app.selected().unwrap().name, "lab-vm-01");
@@ -225,5 +246,36 @@ mod tests {
             app.apply(KeyCode::Char('y')),
             Action::Copy("00000000-0000-4000-8000-000000000004")
         );
+    }
+    #[test]
+    fn project_picker_can_cancel_without_changing_the_project_or_filter() {
+        let mut app = App {
+            query: "FRA".to_string(),
+            ..App::default()
+        };
+        app.apply(KeyCode::Char('p'));
+        app.apply(KeyCode::Down);
+        assert_eq!(app.project, 0);
+        assert_eq!(app.project_picker, Some(1));
+        app.apply(KeyCode::Esc);
+        assert_eq!(app.project_picker, None);
+        assert_eq!(app.project, 0);
+        assert_eq!(app.query, "FRA");
+    }
+
+    #[test]
+    fn project_picker_confirms_selection_and_clears_stale_resource_filter() {
+        let mut app = App::default();
+        app.apply(KeyCode::Char('2'));
+        app.query = "demo-bm".to_string();
+        app.apply(KeyCode::Char('p'));
+        app.apply(KeyCode::Down);
+        app.apply(KeyCode::Down);
+        app.apply(KeyCode::Enter);
+        assert_eq!(app.selected().unwrap().name, "lab-bm-01");
+        assert_eq!(app.project_picker, None);
+        assert!(app.query.is_empty());
+        app.apply(KeyCode::Char('p'));
+        assert_eq!(app.project_picker, Some(1));
     }
 }

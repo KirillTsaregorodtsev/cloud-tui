@@ -34,7 +34,7 @@ Use an interactive terminal. At 84 columns or wider, the inventory and selection
 | Key | Action |
 | --- | --- |
 | `1`, `2` or Tab | Switch between VM and Bare Metal |
-| `p` | Switch demo project |
+| `p` | Open the project picker; ↑/↓ to move, Enter to switch, Esc to cancel |
 | ↑/↓ or `j`/`k` | Move the selection |
 | `/` | Search by name, region, state, ID, or IP |
 | Enter / Esc in search | Apply / clear search |
@@ -42,6 +42,8 @@ Use an interactive terminal. At 84 columns or wider, the inventory and selection
 | `y` | Copy the full selected ID |
 | `r` | Refresh demo display (no network) |
 | `q` / Ctrl-C | Quit |
+
+The picker starts on the current project. Switching clears the old resource filter and keeps the active VM or Bare Metal tab.
 
 Clipboard uses `pbcopy` on macOS and `wl-copy` or `xclip` on Linux. If unavailable, open Details to view the full ID. The example IP addresses are from documentation ranges.
 

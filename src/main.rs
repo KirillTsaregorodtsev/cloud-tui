@@ -5,10 +5,13 @@ use std::time::{Duration, Instant};
 use cloud_tui::app::{Action, App, Kind, PROJECTS};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
-    layout::{Constraint, Layout},
+    layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Tabs, Wrap},
+    widgets::{
+        Block, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState,
+        Tabs, Wrap,
+    },
     Frame,
 };
 
@@ -237,7 +240,9 @@ fn draw(frame: &mut Frame, app: &App, elapsed: Duration) {
         );
     }
 
-    let keys = if app.searching {
+    let keys = if app.project_picker.is_some() {
+        " ↑↓ Select project   Enter Confirm   Esc Cancel"
+    } else if app.searching {
         " Enter Apply  Esc Clear"
     } else if area.width < 70 {
         " ↑↓  1/2  / filter  p  Enter  y  r  q"
@@ -251,6 +256,42 @@ fn draw(frame: &mut Frame, app: &App, elapsed: Duration) {
         ]),
         footer,
     );
+    if let Some(index) = app.project_picker {
+        let width = area.width.min(44);
+        let height = area.height.min((PROJECTS.len() as u16).saturating_add(3));
+        let popup = Rect::new(
+            area.x + (area.width - width) / 2,
+            area.y + (area.height - height) / 2,
+            width,
+            height,
+        );
+        let rows = PROJECTS.iter().enumerate().map(|(i, name)| {
+            if i == app.project {
+                ListItem::new(format!("{name}  (current)"))
+            } else {
+                ListItem::new(*name)
+            }
+        });
+        let list = List::new(rows)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Switch project ")
+                    .border_style(Style::default().fg(Color::Cyan)),
+            )
+            .highlight_symbol("› ")
+            .highlight_style(
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            );
+        frame.render_widget(Clear, popup);
+        frame.render_stateful_widget(
+            list,
+            popup,
+            &mut ListState::default().with_selected(Some(index)),
+        );
+    }
 }
 
 fn status_color(status: &str) -> Color {
