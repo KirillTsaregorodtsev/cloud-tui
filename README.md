@@ -78,12 +78,14 @@ build scripts):
 ```sh
 cargo build --locked
 # Populate GCLOUD_API_KEY securely in the environment before running:
-GCLOUD_API_URL=https://api.gcore.com ./target/debug/cloud-tui --live
+GCLOUD_API_URL=https://api.gcore.com/cloud ./target/debug/cloud-tui --live
 ```
 
 Configuration precedence:
 
 - URL: `--base-url` → `GCLOUD_API_URL` → `base_url` in `--config`.
+  Use the HTTPS origin or the Cloud base path ending in `/cloud` (with or without
+  a trailing slash). Do not include `/v1` or a resource path.
 - Key: `--api-key` → `GCLOUD_API_KEY` → `api_key` in `--config`. Prefer the
   environment or a private file: arguments can be visible in process lists or
   shell history.

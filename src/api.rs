@@ -77,7 +77,12 @@ impl Api {
         {
             return Err("Use an HTTPS API URL without credentials, query, or fragment".into());
         }
-        let path = format!("{}/", base.path().trim_end_matches('/'));
+        let path = base.path().trim_end_matches('/');
+        let path = if path.ends_with("/cloud") {
+            format!("{path}/")
+        } else {
+            format!("{path}/cloud/")
+        };
         base.set_path(&path);
         let key = key.trim();
         if key.is_empty() || key.bytes().any(|b| b.is_ascii_whitespace()) {
@@ -122,7 +127,7 @@ impl Api {
 
     pub fn projects(&self) -> Result<Vec<Project>, String> {
         Ok(self
-            .list("cloud/v1/projects", |p: &ProjectRow| p.id)?
+            .list("v1/projects", |p: &ProjectRow| p.id)?
             .into_iter()
             .map(|p| Project {
                 id: p.id,
@@ -136,7 +141,7 @@ impl Api {
             Kind::Vm => "instances",
             Kind::BareMetal => "baremetal/servers",
         };
-        let path = format!("cloud/v1/projects/{project_id}/{suffix}");
+        let path = format!("v1/projects/{project_id}/{suffix}");
         Ok(self
             .list(&path, |r: &ResourceRow| r.id.clone())?
             .into_iter()
@@ -311,7 +316,7 @@ mod tests {
     #[test]
     fn http_log_keeps_actual_prefixed_path_status_and_id_without_body_or_key() {
         let (url, task) = mock(vec![(
-            "/cloud/cloud/v1/projects?limit=100&offset=0",
+            "/cloud/v1/projects?limit=100&offset=0",
             404,
             r#"{"request_id":"test-404","detail":"private-response-content"}"#,
         )]);
@@ -323,7 +328,7 @@ mod tests {
         let logs = client.request_logs();
         assert_eq!(logs.len(), 1);
         assert!(logs[0].contains("GET HTTP 404 · request_id test-404"));
-        assert!(logs[0].contains("/cloud/cloud/v1/projects?limit=100&offset=0"));
+        assert!(logs[0].contains("/cloud/v1/projects?limit=100&offset=0"));
         assert!(
             !logs[0].contains("synthetic-test-key")
                 && !logs[0].contains("private-response-content")
@@ -360,22 +365,23 @@ mod tests {
     fn loads_instances_and_bare_metal_on_documented_global_paths() {
         let (url, task) = mock(vec![
             (
-                "/cloud/v1/projects/7/instances?limit=100&offset=0",
+                "/proxy/cloud/v1/projects/7/instances?limit=100&offset=0",
                 200,
                 r#"{"count":1,"results":[{"id":"vm-1","name":"VM","status":"active","region_id":12,"interfaces":[{"ip_assignments":[{"ip_address":"192.0.2.8"}]}]}]}"#,
             ),
             (
-                "/cloud/v1/projects/7/instances?limit=100&offset=1",
+                "/proxy/cloud/v1/projects/7/instances?limit=100&offset=1",
                 200,
                 r#"{"results":[]}"#,
             ),
             (
-                "/cloud/v1/projects/7/baremetal/servers?limit=100&offset=0",
+                "/proxy/cloud/v1/projects/7/baremetal/servers?limit=100&offset=0",
                 403,
                 r#"{"detail":"sensitive body","request_id":"req-403"}"#,
             ),
         ]);
-        let client = Api::new_inner(&url, "synthetic-test-key", true).unwrap();
+        let client =
+            Api::new_inner(&format!("{url}/proxy/cloud/"), "synthetic-test-key", true).unwrap();
         let vm = client.resources(7, Kind::Vm).unwrap();
         assert_eq!(
             (
