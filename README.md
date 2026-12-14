@@ -1,11 +1,11 @@
 # Cloud TUI
 
-A small Rust terminal UI for browsing a **synthetic** cloud inventory. This prototype is local and read-only: no API requests, credentials, or real customer data. The green UI ALIVE dot is a local heartbeat, not a Cloud API health check.
+A small read-only terminal UI for Gcore Cloud. It starts with **synthetic** data and no network requests. Opt in to live lists with `--live`. The green dot indicates local UI activity, not API health.
 
 ## Terminal preview
 
 ```text
- CLOUD TUI   MOCK DATA   Project: qa-sandbox [p]                                                     ● UI ALIVE
+ G  CLOUD TUI  MOCK DATA   Project: qa-sandbox [p]                                                     ●
 
  1  VM │ 2  Bare Metal
 ┌ Inventory ───────────────────────────────────────────────────┐┌ Selection ───────────────────────────────────┐
@@ -40,7 +40,8 @@ Use an interactive terminal. At 84 columns or wider, the inventory and selection
 | Enter / Esc in search | Apply / clear search |
 | Enter / Esc | Open details / close details (or clear the filter) |
 | `y` | Copy the full selected ID |
-| `r` | Refresh demo display (no network) |
+| `r` | Refresh resource lists (offline in demo) |
+| `P` | Refresh the project list (live only) |
 | `q` / Ctrl-C | Quit |
 
 The picker starts on the current project. Switching clears the old resource filter and keeps the active VM or Bare Metal tab.
@@ -62,3 +63,46 @@ podman run --rm -it -v "$PWD:/work:ro" -w /work \
 ```
 
 The container needs network access to download build dependencies. The demo itself makes no network requests. A Linux container does not share the Mac clipboard; open Details to see the full ID.
+
+
+## Live read-only lists
+
+Live mode requires an explicit HTTPS API base URL and Gcore API key. Use the
+appropriate trusted endpoint and a read-only credential. To test against a
+non-production endpoint, set its URL locally; no environment-specific URLs or
+credentials belong in this repository.
+
+Build before exposing a credential to the process (Cargo can run dependency
+build scripts):
+
+```sh
+cargo build --locked
+# Populate GCORE_API_KEY securely in the environment before running:
+GCORE_API_URL=https://api.gcore.com ./target/debug/cloud-tui --live
+```
+
+Configuration precedence:
+
+- URL: `--base-url` → `GCORE_API_URL` → `base_url` in `--config`.
+- Key: `--api-key` → `GCORE_API_KEY` → `api_key` in `--config`. Prefer the
+  environment or a private file: arguments can be visible in process lists or
+  shell history.
+
+An explicit JSON file may contain `base_url` and `api_key`. Keep it outside the
+checkout, with permissions `0600`, and pass `--config /path/to/cloud-tui.json`.
+Do not paste, log, or commit real credentials.
+
+```sh
+# Build without credentials; pass the key by environment variable name at runtime.
+podman build -t cloud-tui:local .
+podman run --rm -it -e GCORE_API_KEY -e GCORE_API_URL cloud-tui:local --live
+```
+
+The app sends only GET requests to the documented lists for
+[projects](https://docs.gcore.com/api-reference/cloud/projects/list-projects),
+[instances](https://docs.gcore.com/api-reference/cloud/instances/list-instances),
+and [bare metal](https://docs.gcore.com/api-reference/cloud/bare-metal/list-bare-metal-servers).
+The VM and Bare Metal tabs load independently across all regions for the project;
+the region column uses API region IDs. Errors show the HTTP status and request ID
+when available. Blank or unavailable fields are shown as a dash. The client does
+not follow HTTP redirects, and does not fall back to demo data in live mode.

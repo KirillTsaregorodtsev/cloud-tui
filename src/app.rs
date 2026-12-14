@@ -1,6 +1,12 @@
 use crossterm::event::KeyCode;
+use std::borrow::Cow;
 
-pub const PROJECTS: [&str; 2] = ["qa-sandbox", "integration-lab"];
+const PROJECTS: [&str; 2] = ["qa-sandbox", "integration-lab"];
+
+pub struct Project {
+    pub id: u64,
+    pub name: String,
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Kind {
@@ -9,26 +15,27 @@ pub enum Kind {
     BareMetal,
 }
 
+#[derive(Clone)]
 pub struct Resource {
     pub kind: Kind,
-    pub project: &'static str,
-    pub name: &'static str,
-    pub region: &'static str,
-    pub status: &'static str,
-    pub id: &'static str,
-    pub ip: &'static str,
+    pub project_id: u64,
+    pub name: Cow<'static, str>,
+    pub region: Cow<'static, str>,
+    pub status: Cow<'static, str>,
+    pub id: Cow<'static, str>,
+    pub ip: Cow<'static, str>,
 }
 
 macro_rules! demo {
     ($n:literal, $project:expr, $kind:ident, $name:literal, $region:literal, $status:literal, $ip:literal) => {
         Resource {
             kind: Kind::$kind,
-            project: PROJECTS[$project],
-            name: $name,
-            region: $region,
-            status: $status,
-            id: concat!("00000000-0000-4000-8000-0000000000", $n),
-            ip: $ip,
+            project_id: $project as u64,
+            name: Cow::Borrowed($name),
+            region: Cow::Borrowed($region),
+            status: Cow::Borrowed($status),
+            id: Cow::Borrowed(concat!("00000000-0000-4000-8000-0000000000", $n)),
+            ip: Cow::Borrowed($ip),
         }
     };
 }
@@ -64,12 +71,20 @@ static RESOURCES: [Resource; 9] = [
 pub enum Action {
     None,
     Quit,
-    Copy(&'static str),
+    Copy(String),
+    LoadResources,
+    ReloadProjects,
 }
 
-#[derive(Default)]
 pub struct App {
     pub kind: Kind,
+    pub live: bool,
+    pub projects: Vec<Project>,
+    pub resources: Vec<Resource>,
+    pub project_loading: bool,
+    pub project_error: Option<String>,
+    pub loading: [bool; 2],
+    pub errors: [Option<String>; 2],
     pub project: usize,
     pub project_picker: Option<usize>,
     pub index: usize,
@@ -79,22 +94,86 @@ pub struct App {
     pub notice: &'static str,
 }
 
+impl Default for App {
+    fn default() -> Self {
+        let mut app = Self::live();
+        app.live = false;
+        app.projects = PROJECTS
+            .iter()
+            .enumerate()
+            .map(|(id, name)| Project {
+                id: id as u64,
+                name: (*name).into(),
+            })
+            .collect();
+        app.resources = RESOURCES.to_vec();
+        app
+    }
+}
+
+impl Kind {
+    pub fn slot(self) -> usize {
+        usize::from(self == Self::BareMetal)
+    }
+}
+
 impl App {
-    pub fn visible(&self) -> Vec<&'static Resource> {
+    pub fn live() -> Self {
+        Self {
+            live: true,
+            projects: vec![],
+            resources: vec![],
+            project_loading: false,
+            project_error: None,
+            loading: [false; 2],
+            errors: [None, None],
+            kind: Kind::Vm,
+            project: 0,
+            project_picker: None,
+            index: 0,
+            query: String::new(),
+            searching: false,
+            detail: false,
+            notice: "",
+        }
+    }
+
+    pub fn current_project(&self) -> Option<&Project> {
+        self.projects.get(self.project)
+    }
+
+    pub fn inventory_hint(&self) -> Option<(&str, bool)> {
+        if self.project_loading {
+            return Some(("Loading projects…", false));
+        }
+        if let Some(error) = &self.project_error {
+            return Some((error, true));
+        }
+        if self.current_project().is_none() {
+            return Some(("No projects available. Press r to retry.", false));
+        }
+        let slot = self.kind.slot();
+        if self.loading[slot] {
+            return Some(("Loading resources…", false));
+        }
+        self.errors[slot].as_deref().map(|error| (error, true))
+    }
+
+    pub fn visible(&self) -> Vec<&Resource> {
         let query = self.query.to_ascii_lowercase();
-        RESOURCES
+        self.resources
             .iter()
             .filter(|r| {
-                r.project == PROJECTS[self.project]
+                self.current_project().is_some_and(|p| r.project_id == p.id)
                     && r.kind == self.kind
-                    && [r.name, r.region, r.status, r.id, r.ip]
+                    && [&r.name, &r.region, &r.status, &r.id, &r.ip]
                         .iter()
                         .any(|s| s.to_ascii_lowercase().contains(&query))
             })
             .collect()
     }
 
-    pub fn selected(&self) -> Option<&'static Resource> {
+    pub fn selected(&self) -> Option<&Resource> {
         self.visible().get(self.index).copied()
     }
 
@@ -113,7 +192,8 @@ impl App {
                     self.project_picker = Some(index.saturating_sub(1))
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    self.project_picker = Some((index + 1).min(PROJECTS.len() - 1))
+                    self.project_picker =
+                        Some((index + 1).min(self.projects.len().saturating_sub(1)))
                 }
                 KeyCode::Enter => {
                     if self.project != index {
@@ -121,6 +201,12 @@ impl App {
                         self.index = 0;
                         self.query.clear();
                         self.detail = false;
+                        self.project_picker = None;
+                        return if self.live {
+                            Action::LoadResources
+                        } else {
+                            Action::None
+                        };
                     }
                     self.project_picker = None;
                 }
@@ -158,7 +244,9 @@ impl App {
             } else {
                 Kind::Vm
             }),
-            KeyCode::Char('p') => self.project_picker = Some(self.project),
+            KeyCode::Char('p') if !self.projects.is_empty() && !self.project_loading => {
+                self.project_picker = Some(self.project)
+            }
             KeyCode::Up | KeyCode::Char('k') => self.index = self.index.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => {
                 self.index = (self.index + 1).min(self.visible().len().saturating_sub(1))
@@ -171,7 +259,18 @@ impl App {
             }
             KeyCode::Char('y') => {
                 if let Some(r) = self.selected() {
-                    return Action::Copy(r.id);
+                    return Action::Copy(r.id.to_string());
+                }
+            }
+            KeyCode::Char('P') if self.live => return Action::ReloadProjects,
+            KeyCode::Char('r')
+                if self.live && (self.project_loading || self.loading.iter().any(|&busy| busy)) => {
+            }
+            KeyCode::Char('r') if self.live => {
+                return if self.current_project().is_some() && self.project_error.is_none() {
+                    Action::LoadResources
+                } else {
+                    Action::ReloadProjects
                 }
             }
             KeyCode::Char('r') => self.notice = "Demo refreshed (no API calls)",
@@ -189,7 +288,10 @@ mod tests {
     fn starts_with_vm_across_regions() {
         let app = App::default();
         assert_eq!(
-            app.visible().iter().map(|x| x.region).collect::<Vec<_>>(),
+            app.visible()
+                .iter()
+                .map(|x| x.region.as_ref())
+                .collect::<Vec<_>>(),
             ["FRA", "LUX", "FRA", "WAW"]
         );
     }
@@ -218,7 +320,7 @@ mod tests {
         app.apply(KeyCode::Char('p'));
         app.apply(KeyCode::Down);
         app.apply(KeyCode::Enter);
-        assert_eq!(app.selected().unwrap().project, PROJECTS[1]);
+        assert_eq!(app.selected().unwrap().project_id, 1);
         app.apply(KeyCode::Char('1'));
         assert_eq!(app.selected().unwrap().name, "lab-vm-01");
     }
@@ -244,7 +346,7 @@ mod tests {
         assert_eq!(app.index, 3);
         assert_eq!(
             app.apply(KeyCode::Char('y')),
-            Action::Copy("00000000-0000-4000-8000-000000000004")
+            Action::Copy("00000000-0000-4000-8000-000000000004".into())
         );
     }
     #[test]

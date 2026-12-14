@@ -2,7 +2,12 @@ use std::io::{self, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use cloud_tui::app::{Action, App, Kind, PROJECTS};
+use cloud_tui::{
+    api::Api,
+    app::{Action, App, Kind},
+    live::Live,
+    options::{self, Launch},
+};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
     layout::{Constraint, Layout, Rect},
@@ -16,15 +21,29 @@ use ratatui::{
 };
 
 fn main() -> io::Result<()> {
-    if std::env::args().any(|a| a == "--help" || a == "-h") {
-        println!("cloud-tui: read-only synthetic cloud inventory demo\nRun without arguments in an interactive terminal.");
-        return Ok(());
+    let launch = options::parse(std::env::args().skip(1), |k| std::env::var(k).ok())
+        .map_err(io::Error::other)?;
+    let (mut app, mut live) = match launch {
+        Launch::Help => {
+            println!("{}", options::HELP);
+            return Ok(());
+        }
+        Launch::Demo => (App::default(), None),
+        Launch::Live { base, key } => (
+            App::live(),
+            Some(Live::new(Api::new(&base, &key).map_err(io::Error::other)?)),
+        ),
+    };
+    if let Some(live) = &mut live {
+        live.load_projects(&mut app);
     }
     let mut terminal = ratatui::init();
     let result = (|| {
-        let mut app = App::default();
         let started = Instant::now();
         loop {
+            if let Some(live) = &mut live {
+                live.poll(&mut app);
+            }
             terminal.draw(|f| draw(f, &app, started.elapsed()))?;
             if !event::poll(Duration::from_millis(150))? {
                 continue;
@@ -39,10 +58,20 @@ fn main() -> io::Result<()> {
                 match app.apply(key.code) {
                     Action::Quit => break,
                     Action::Copy(id) => {
-                        app.notice = if copy(id).is_ok() {
+                        app.notice = if copy(&id).is_ok() {
                             "Copied full ID"
                         } else {
                             "Clipboard unavailable; full ID is in Details"
+                        }
+                    }
+                    Action::LoadResources => {
+                        if let Some(live) = &mut live {
+                            live.load_resources(&mut app);
+                        }
+                    }
+                    Action::ReloadProjects => {
+                        if let Some(live) = &mut live {
+                            live.load_projects(&mut app);
                         }
                     }
                     Action::None => {}
@@ -63,6 +92,7 @@ fn copy(id: &str) -> io::Result<()> {
     for (tool, args) in tools {
         let Ok(mut child) = Command::new(tool)
             .args(*args)
+            .env_remove("GCORE_API_KEY")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -85,7 +115,7 @@ fn draw(frame: &mut Frame, app: &App, elapsed: Duration) {
     let area = frame.area();
     if area.height < 10 || area.width < 42 {
         frame.render_widget(
-            Paragraph::new("Cloud TUI demo · enlarge terminal · q quit").wrap(Wrap { trim: true }),
+            Paragraph::new("Cloud TUI · enlarge terminal · q quit").wrap(Wrap { trim: true }),
             area,
         );
         return;
@@ -101,22 +131,32 @@ fn draw(frame: &mut Frame, app: &App, elapsed: Duration) {
     .areas(area);
 
     let [title, heartbeat] =
-        Layout::horizontal([Constraint::Min(1), Constraint::Length(12)]).areas(header);
+        Layout::horizontal([Constraint::Min(1), Constraint::Length(3)]).areas(header);
     let lit = (elapsed.as_millis() / 600) & 1 == 0;
     frame.render_widget(
         Paragraph::new(if lit {
-            "● UI ALIVE".light_green().bold()
+            "●".light_green().bold()
         } else {
-            "○ UI ALIVE".green()
+            "○".green()
         })
         .right_aligned(),
         heartbeat,
     );
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            " CLOUD TUI ".black().on_cyan().bold(),
-            "  MOCK DATA ".yellow().bold(),
-            Span::raw(format!("  Project: {} [p]", PROJECTS[app.project])),
+            " G ".black().on_cyan().bold(),
+            " CLOUD TUI ".cyan().bold(),
+            if app.live {
+                " LIVE · READ-ONLY ".green().bold()
+            } else {
+                " MOCK DATA ".yellow().bold()
+            },
+            Span::raw(format!(
+                "  Project: {} [p]",
+                app.current_project()
+                    .map(|p| p.name.as_str())
+                    .unwrap_or("—")
+            )),
         ])),
         title,
     );
@@ -160,20 +200,32 @@ fn draw(frame: &mut Frame, app: &App, elapsed: Duration) {
     }
 
     if list != body || side != Some(body) {
-        if rows.is_empty() {
+        if let Some((hint, is_error)) = app.inventory_hint() {
             frame.render_widget(
-                Paragraph::new(" No matching resources. Esc clears the filter.")
+                Paragraph::new(hint)
+                    .fg(if is_error { Color::Red } else { Color::Gray })
                     .block(Block::default().borders(Borders::ALL).title(" Inventory "))
                     .wrap(Wrap { trim: true }),
+                list,
+            );
+        } else if rows.is_empty() {
+            frame.render_widget(
+                Paragraph::new(if app.query.is_empty() {
+                    " No resources."
+                } else {
+                    " No matching resources. Esc clears the filter."
+                })
+                .block(Block::default().borders(Borders::ALL).title(" Inventory "))
+                .wrap(Wrap { trim: true }),
                 list,
             );
         } else {
             let table = Table::new(
                 rows.iter().map(|r| {
                     Row::new([
-                        Cell::from(r.name),
-                        Cell::from(r.region),
-                        Cell::from(r.status).fg(status_color(r.status)),
+                        Cell::from(r.name.as_ref()),
+                        Cell::from(r.region.as_ref()),
+                        Cell::from(r.status.as_ref()).fg(status_color(&r.status)),
                     ])
                 }),
                 [
@@ -201,20 +253,20 @@ fn draw(frame: &mut Frame, app: &App, elapsed: Duration) {
     if let Some(side) = side {
         let text = match app.selected() {
             Some(r) => vec![
-                Line::from(r.name.cyan().bold()),
+                Line::from(r.name.as_ref().cyan().bold()),
                 Line::default(),
                 Line::from(format!("Region  {}", r.region)),
                 Line::from(vec![
                     Span::raw("Status  "),
-                    r.status.fg(status_color(r.status)),
+                    r.status.as_ref().fg(status_color(&r.status)),
                 ]),
                 Line::from(format!("IP      {}", r.ip)),
                 Line::default(),
                 Line::from("Resource ID".dark_gray()),
                 Line::from(if app.detail {
-                    r.id.to_owned()
+                    r.id.to_string()
                 } else {
-                    format!("{}…{}", &r.id[..8], &r.id[r.id.len() - 4..])
+                    short_id(&r.id)
                 }),
                 Line::default(),
                 Line::from(
@@ -258,18 +310,23 @@ fn draw(frame: &mut Frame, app: &App, elapsed: Duration) {
     );
     if let Some(index) = app.project_picker {
         let width = area.width.min(44);
-        let height = area.height.min((PROJECTS.len() as u16).saturating_add(3));
+        let height = (area.height - 2).min(
+            u16::try_from(app.projects.len())
+                .unwrap_or(u16::MAX)
+                .saturating_add(3),
+        );
         let popup = Rect::new(
             area.x + (area.width - width) / 2,
             area.y + (area.height - height) / 2,
             width,
             height,
         );
-        let rows = PROJECTS.iter().enumerate().map(|(i, name)| {
+        let rows = app.projects.iter().enumerate().map(|(i, project)| {
+            let name = &project.name;
             if i == app.project {
                 ListItem::new(format!("{name}  (current)"))
             } else {
-                ListItem::new(*name)
+                ListItem::new(name.as_str())
             }
         });
         let list = List::new(rows)
@@ -292,6 +349,18 @@ fn draw(frame: &mut Frame, app: &App, elapsed: Duration) {
             &mut ListState::default().with_selected(Some(index)),
         );
     }
+}
+
+fn short_id(id: &str) -> String {
+    let chars: Vec<_> = id.chars().collect();
+    if chars.len() <= 12 {
+        return id.to_string();
+    }
+    format!(
+        "{}…{}",
+        chars[..8].iter().collect::<String>(),
+        chars[chars.len() - 4..].iter().collect::<String>()
+    )
 }
 
 fn status_color(status: &str) -> Color {
@@ -325,9 +394,10 @@ mod tests {
         let app = App::default();
         let lit = lines(&app, Duration::ZERO, 100, 20);
         let dim = lines(&app, Duration::from_millis(600), 100, 20);
-        assert!(lit[0].contains("● UI ALIVE"));
-        assert!(dim[0].contains("○ UI ALIVE"));
-        assert!(lines(&app, Duration::from_millis(1200), 100, 20)[0].contains("● UI ALIVE"));
+        assert!(lit[0].contains("●"));
+        assert!(lit[0].contains("G") && !lit[0].contains("UI ALIVE"));
+        assert!(dim[0].contains("○"));
+        assert!(lines(&app, Duration::from_millis(1200), 100, 20)[0].contains("●"));
     }
 
     #[test]
