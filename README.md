@@ -1,14 +1,13 @@
 # Cloud TUI
 
-A small Rust terminal UI for browsing a **synthetic** cloud inventory. This prototype is local and read-only: no API requests, credentials, or real customer data.
+A small Rust terminal UI for browsing a **synthetic** cloud inventory. This prototype is local and read-only: no API requests, credentials, or real customer data. The green UI ALIVE dot is a local heartbeat, not a Cloud API health check.
 
 ## Terminal preview
 
 ```text
- CLOUD TUI   MOCK DATA   Project: qa-sandbox [p]
+ CLOUD TUI   MOCK DATA   Project: qa-sandbox [p]                                                     ● UI ALIVE
 
  1  VM │ 2  Bare Metal
- / Filter:    ·   4 shown
 ┌ Inventory ───────────────────────────────────────────────────┐┌ Selection ───────────────────────────────────┐
 │  NAME                                   REGION  STATUS       ││demo-vm-01                                    │
 │› demo-vm-01                             FRA     ACTIVE       ││                                              │
@@ -22,6 +21,7 @@ A small Rust terminal UI for browsing a **synthetic** cloud inventory. This prot
 │                                                              ││Enter shows the full ID                       │
 │                                                              ││                                              │
 
+ / Filter:    ·   4 shown
  ↑↓ Select   Enter Details   y Copy ID   p Project   r Refresh   q Quit
 ```
 

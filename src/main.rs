@@ -1,5 +1,6 @@
 use std::io::{self, Write};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use cloud_tui::app::{Action, App, Kind, PROJECTS};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -19,8 +20,12 @@ fn main() -> io::Result<()> {
     let mut terminal = ratatui::init();
     let result = (|| {
         let mut app = App::default();
+        let started = Instant::now();
         loop {
-            terminal.draw(|f| draw(f, &app))?;
+            terminal.draw(|f| draw(f, &app, started.elapsed()))?;
+            if !event::poll(Duration::from_millis(150))? {
+                continue;
+            }
             if let Event::Key(key) = event::read()? {
                 if matches!(key.kind, KeyEventKind::Release) {
                     continue;
@@ -73,7 +78,7 @@ fn copy(id: &str) -> io::Result<()> {
     Err(io::Error::other("clipboard helper unavailable"))
 }
 
-fn draw(frame: &mut Frame, app: &App) {
+fn draw(frame: &mut Frame, app: &App, elapsed: Duration) {
     let area = frame.area();
     if area.height < 10 || area.width < 42 {
         frame.render_widget(
@@ -83,22 +88,34 @@ fn draw(frame: &mut Frame, app: &App) {
         return;
     }
 
-    let [header, tabs, search, body, footer] = Layout::vertical([
+    let [header, tabs, body, search, footer] = Layout::vertical([
         Constraint::Length(2),
         Constraint::Length(1),
-        Constraint::Length(1),
         Constraint::Min(3),
+        Constraint::Length(1),
         Constraint::Length(2),
     ])
     .areas(area);
 
+    let [title, heartbeat] =
+        Layout::horizontal([Constraint::Min(1), Constraint::Length(12)]).areas(header);
+    let lit = (elapsed.as_millis() / 600) & 1 == 0;
+    frame.render_widget(
+        Paragraph::new(if lit {
+            "● UI ALIVE".light_green().bold()
+        } else {
+            "○ UI ALIVE".green()
+        })
+        .right_aligned(),
+        heartbeat,
+    );
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             " CLOUD TUI ".black().on_cyan().bold(),
             "  MOCK DATA ".yellow().bold(),
             Span::raw(format!("  Project: {} [p]", PROJECTS[app.project])),
         ])),
-        header,
+        title,
     );
 
     let rows = app.visible();
@@ -242,5 +259,49 @@ fn status_color(status: &str) -> Color {
         "ERROR" => Color::Red,
         "BUILD" | "PROVISIONING" => Color::Yellow,
         _ => Color::Gray,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn lines(app: &App, elapsed: Duration, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, app, elapsed)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(width as usize)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn demo_heartbeat_blinks_in_header() {
+        let app = App::default();
+        let lit = lines(&app, Duration::ZERO, 100, 20);
+        let dim = lines(&app, Duration::from_millis(600), 100, 20);
+        assert!(lit[0].contains("● UI ALIVE"));
+        assert!(dim[0].contains("○ UI ALIVE"));
+        assert!(lines(&app, Duration::from_millis(1200), 100, 20)[0].contains("● UI ALIVE"));
+    }
+
+    #[test]
+    fn active_filter_is_directly_above_keyboard_shortcuts_even_in_details() {
+        let mut app = App::default();
+        app.apply(KeyCode::Enter);
+        app.apply(KeyCode::Char('/'));
+        for c in "FRA".chars() {
+            app.apply(KeyCode::Char(c));
+        }
+        for width in [60, 100] {
+            let rows = lines(&app, Duration::ZERO, width, 20);
+            assert!(rows[17].contains("Filter: FRA▏"));
+            assert!(rows[19].contains("Enter Apply"));
+            assert!(!rows[..17].iter().any(|row| row.contains("Filter:")));
+        }
     }
 }
