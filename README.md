@@ -106,3 +106,8 @@ The VM and Bare Metal tabs load independently across all regions for the project
 the region column uses API region IDs. Errors show the HTTP status and request ID
 when available. Blank or unavailable fields are shown as a dash. The client does
 not follow HTTP redirects, and does not fall back to demo data in live mode.
+
+Press `l` (Logs, next to Refresh) to toggle the HTTP panel above the filter.
+It shows the newest completed requests, their paths, HTTP status or network error,
+duration, and request ID when available. Logs stay in memory; no header values
+other than validated request IDs, credentials, or response bodies are shown.

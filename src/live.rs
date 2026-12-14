@@ -80,6 +80,9 @@ impl Live {
     }
 
     pub fn poll(&mut self, app: &mut App) {
+        if app.show_logs {
+            app.request_logs = self.api.request_logs();
+        }
         while let Ok(update) = self.rx.try_recv() {
             match update {
                 Update::Projects(result) => {

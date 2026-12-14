@@ -6,16 +6,23 @@ use reqwest::{
     Url,
 };
 use serde::{de::DeserializeOwned, Deserialize};
-use std::{collections::HashSet, io::Read, time::Duration};
+use std::{
+    collections::{HashSet, VecDeque},
+    io::Read,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 const PAGE_SIZE: usize = 100;
 const MAX_BODY: u64 = 8 * 1024 * 1024;
+const MAX_LOGS: usize = 10;
 
 #[derive(Clone)]
 pub struct Api {
     base: Url,
     key: HeaderValue,
     client: Client,
+    logs: Arc<Mutex<VecDeque<String>>>,
 }
 
 #[derive(Deserialize)]
@@ -85,7 +92,32 @@ impl Api {
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|_| "Could not initialize HTTPS client".to_string())?;
-        Ok(Self { base, key, client })
+        Ok(Self {
+            base,
+            key,
+            client,
+            logs: Arc::default(),
+        })
+    }
+
+    pub fn request_logs(&self) -> Vec<String> {
+        self.logs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    fn log_request(&self, result: &str, target: &str, elapsed: Duration) {
+        let mut logs = self.logs.lock().unwrap_or_else(|e| e.into_inner());
+        if logs.len() == MAX_LOGS {
+            logs.pop_front();
+        }
+        logs.push_back(format!(
+            "GET {result} · {} ms · {target}",
+            elapsed.as_millis()
+        ));
     }
 
     pub fn projects(&self) -> Result<Vec<Project>, String> {
@@ -146,6 +178,15 @@ impl Api {
             url.query_pairs_mut()
                 .append_pair("limit", &PAGE_SIZE.to_string())
                 .append_pair("offset", &offset.to_string());
+            // Only the path and our own numeric paging parameters are shown.
+            let secret = self
+                .key
+                .to_str()
+                .unwrap_or_default()
+                .trim_start_matches("APIKey ");
+            let target = format!("{}?limit={PAGE_SIZE}&offset={offset}", url.path())
+                .replace(secret, "[redacted]");
+            let started = Instant::now();
             let response = self
                 .client
                 .get(url)
@@ -153,11 +194,13 @@ impl Api {
                 .header("Accept", "application/json")
                 .send()
                 .map_err(|e| {
-                    if e.is_timeout() {
-                        "Request timed out".to_string()
+                    let error = if e.is_timeout() {
+                        "Request timed out"
                     } else {
-                        "Could not reach API (network or TLS error)".to_string()
-                    }
+                        "Could not reach API (network or TLS error)"
+                    };
+                    self.log_request(error, &target, started.elapsed());
+                    error.to_string()
                 })?;
             let status = response.status();
             let header_id = response
@@ -166,26 +209,31 @@ impl Api {
                 .and_then(|s| s.to_str().ok())
                 .map(str::to_owned);
             let mut bytes = Vec::new();
-            response
-                .take(MAX_BODY + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|_| "Could not read API response".to_string())?;
-            if !status.is_success() {
-                let id = serde_json::from_slice::<Problem>(&bytes)
-                    .ok()
-                    .and_then(|e| e.request_id)
-                    .or(header_id)
-                    .filter(|id| {
-                        !id.is_empty()
-                            && id.len() <= 96
-                            && id
-                                .bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-                    });
-                return Err(match id {
-                    Some(id) => format!("HTTP {} · request_id {id}", status.as_u16()),
-                    None => format!("HTTP {}", status.as_u16()),
+            let read = response.take(MAX_BODY + 1).read_to_end(&mut bytes);
+            let id = (!status.is_success())
+                .then(|| {
+                    serde_json::from_slice::<Problem>(&bytes)
+                        .ok()
+                        .and_then(|e| e.request_id)
+                })
+                .flatten()
+                .or(header_id)
+                .filter(|id| {
+                    !id.is_empty()
+                        && id.len() <= 96
+                        && !id.contains(secret)
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
                 });
+            let outcome = match id {
+                Some(id) => format!("HTTP {} · request_id {id}", status.as_u16()),
+                None => format!("HTTP {}", status.as_u16()),
+            };
+            self.log_request(&outcome, &target, started.elapsed());
+            read.map_err(|_| "Could not read API response".to_string())?;
+            if !status.is_success() {
+                return Err(outcome);
             }
             if bytes.len() as u64 > MAX_BODY {
                 return Err("API response exceeds 8 MiB".into());
@@ -258,6 +306,29 @@ mod tests {
             }
         });
         (url, task)
+    }
+
+    #[test]
+    fn http_log_keeps_actual_prefixed_path_status_and_id_without_body_or_key() {
+        let (url, task) = mock(vec![(
+            "/cloud/cloud/v1/projects?limit=100&offset=0",
+            404,
+            r#"{"request_id":"test-404","detail":"private-response-content"}"#,
+        )]);
+        let client = Api::new_inner(&format!("{url}/cloud"), "synthetic-test-key", true).unwrap();
+        assert_eq!(
+            client.clone().projects().err().unwrap(),
+            "HTTP 404 · request_id test-404"
+        );
+        let logs = client.request_logs();
+        assert_eq!(logs.len(), 1);
+        assert!(logs[0].contains("GET HTTP 404 · request_id test-404"));
+        assert!(logs[0].contains("/cloud/cloud/v1/projects?limit=100&offset=0"));
+        assert!(
+            !logs[0].contains("synthetic-test-key")
+                && !logs[0].contains("private-response-content")
+        );
+        task.join().unwrap();
     }
 
     #[test]

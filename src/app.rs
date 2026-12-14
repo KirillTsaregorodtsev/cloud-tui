@@ -91,6 +91,8 @@ pub struct App {
     pub query: String,
     pub searching: bool,
     pub detail: bool,
+    pub show_logs: bool,
+    pub request_logs: Vec<String>,
     pub notice: &'static str,
 }
 
@@ -134,6 +136,8 @@ impl App {
             query: String::new(),
             searching: false,
             detail: false,
+            show_logs: false,
+            request_logs: vec![],
             notice: "",
         }
     }
@@ -236,6 +240,7 @@ impl App {
         }
         match key {
             KeyCode::Char('q') => return Action::Quit,
+            KeyCode::Char('l') => self.show_logs = !self.show_logs,
             KeyCode::Char('/') => self.searching = true,
             KeyCode::Char('1') => self.select_kind(Kind::Vm),
             KeyCode::Char('2') => self.select_kind(Kind::BareMetal),

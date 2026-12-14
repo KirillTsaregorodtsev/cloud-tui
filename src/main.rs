@@ -187,6 +187,19 @@ fn draw(frame: &mut Frame, app: &App, elapsed: Duration) {
         search,
     );
 
+    let (body, log_area) = if app.show_logs && body.height >= 6 {
+        let [inventory, logs] = Layout::vertical([
+            Constraint::Min(3),
+            Constraint::Length((body.height / 2).min(10)),
+        ])
+        .areas(body);
+        (inventory, Some(logs))
+    } else if app.show_logs {
+        (body, Some(body))
+    } else {
+        (body, None)
+    };
+
     let mut list = body;
     let mut side = None;
     if area.width >= 84 {
@@ -292,14 +305,40 @@ fn draw(frame: &mut Frame, app: &App, elapsed: Duration) {
         );
     }
 
+    if let Some(log_area) = log_area {
+        let rows = if app.request_logs.is_empty() {
+            vec![Line::from(if app.live {
+                " No completed requests yet."
+            } else {
+                " Offline demo: no API requests."
+            })]
+        } else {
+            app.request_logs
+                .iter()
+                .rev()
+                .take(log_area.height.saturating_sub(2) as usize)
+                .map(|entry| Line::from(entry.as_str()))
+                .collect()
+        };
+        frame.render_widget(Clear, log_area);
+        frame.render_widget(
+            Paragraph::new(rows).wrap(Wrap { trim: false }).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" HTTP requests · newest first "),
+            ),
+            log_area,
+        );
+    }
+
     let keys = if app.project_picker.is_some() {
         " ↑↓ Select project   Enter Confirm   Esc Cancel"
     } else if app.searching {
         " Enter Apply  Esc Clear"
-    } else if area.width < 70 {
-        " ↑↓  1/2  / filter  p  Enter  y  r  q"
+    } else if area.width < 85 {
+        " ↑↓ 1/2 / p Enter y   r Refresh l Logs q"
     } else {
-        " ↑↓ Select   Enter Details   y Copy ID   p Project   r Refresh   q Quit"
+        " ↑↓ Select   Enter Details   y Copy ID   p Project   r Refresh   l Logs   q Quit"
     };
     frame.render_widget(
         Paragraph::new(vec![
@@ -387,6 +426,22 @@ mod tests {
             .chunks(width as usize)
             .map(|row| row.iter().map(|cell| cell.symbol()).collect())
             .collect()
+    }
+
+    #[test]
+    fn l_toggles_request_logs_above_footer() {
+        let mut app = App::default();
+        let rows = lines(&app, Duration::ZERO, 100, 20);
+        assert!(rows[19].contains("r Refresh   l Logs"));
+        assert!(!rows.iter().any(|r| r.contains("HTTP requests")));
+        app.apply(KeyCode::Char('l'));
+        let rows = lines(&app, Duration::ZERO, 100, 20);
+        assert!(rows[3..17].iter().any(|r| r.contains("HTTP requests")));
+        assert!(rows[17].contains("Filter:"));
+        app.apply(KeyCode::Char('l'));
+        assert!(!lines(&app, Duration::ZERO, 100, 20)
+            .iter()
+            .any(|r| r.contains("HTTP requests")));
     }
 
     #[test]
