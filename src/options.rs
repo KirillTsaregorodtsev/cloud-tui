@@ -1,16 +1,23 @@
 use serde::Deserialize;
-use std::path::Path;
+use std::{path::Path, time::Duration};
+
+pub const DEFAULT_POLL_INTERVAL_SECS: u64 = 5;
 
 pub const HELP: &str = r#"cloud-tui [--demo | --live [--base-url HTTPS_URL] [--config PATH] [--api-key KEY]]
 Without --live, runs offline demo. In live mode:
   URL: --base-url > GCLOUD_API_URL > config base_url (required)
   key: --api-key > GCLOUD_API_KEY > config api_key
+  Config poll_interval_secs: 5 by default, 0 to disable automatic polling.
   Config is a private JSON file. Prefer GCLOUD_API_KEY to passing a key as an argument."#;
 
 pub enum Launch {
     Help,
     Demo,
-    Live { base: String, key: String },
+    Live {
+        base: String,
+        key: String,
+        poll_interval: Option<Duration>,
+    },
 }
 
 #[derive(Default, Deserialize)]
@@ -18,6 +25,7 @@ pub enum Launch {
 struct Config {
     base_url: Option<String>,
     api_key: Option<String>,
+    poll_interval_secs: Option<u64>,
 }
 
 pub fn parse(
@@ -66,7 +74,14 @@ pub fn parse(
         .or_else(|| env("GCLOUD_API_KEY").filter(|s| !s.trim().is_empty()))
         .or(file.api_key)
         .ok_or("Set GCLOUD_API_KEY, --api-key or api_key in --config")?;
-    Ok(Launch::Live { base, key })
+    let secs = file
+        .poll_interval_secs
+        .unwrap_or(DEFAULT_POLL_INTERVAL_SECS);
+    Ok(Launch::Live {
+        base,
+        key,
+        poll_interval: (secs != 0).then(|| Duration::from_secs(secs)),
+    })
 }
 
 fn read_config(path: &Path) -> Result<Config, String> {
@@ -91,8 +106,9 @@ fn read_config(path: &Path) -> Result<Config, String> {
     if bytes.len() > 65536 {
         return Err("Config file is too large".into());
     }
-    serde_json::from_slice(&bytes)
-        .map_err(|_| "Invalid JSON config; supported fields: base_url, api_key".into())
+    serde_json::from_slice(&bytes).map_err(|_| {
+        "Invalid JSON config; supported fields: base_url, api_key, poll_interval_secs".into()
+    })
 }
 
 #[cfg(test)]
@@ -111,19 +127,30 @@ mod tests {
     }
     #[test]
     fn explicit_flags_override_env() {
-        let Launch::Live { base, key } = read(&[
+        let Launch::Live {
+            base,
+            key,
+            poll_interval,
+        } = read(&[
             "--live",
             "--base-url",
             "https://example.org",
             "--api-key",
             "dummy-cli-key",
         ])
-        .unwrap() else {
+        .unwrap()
+        else {
             panic!()
         };
         assert_eq!(base, "https://example.org");
         assert_eq!(key, "dummy-cli-key");
+        assert_eq!(poll_interval, Some(Duration::from_secs(5)));
     }
+    #[test]
+    fn help_describes_the_poll_interval_setting() {
+        assert!(HELP.contains("poll_interval_secs"));
+    }
+
     #[test]
     fn errors_do_not_echo_unknown_argument_values() {
         let err = read(&["--mystery=dummy-sensitive"]).err().unwrap();
@@ -143,7 +170,7 @@ mod tests {
             .mode(0o600)
             .open(&path)
             .unwrap();
-        file.write_all(br#"{"base_url":"https://example.org","api_key":"synthetic-file-key"}"#)
+        file.write_all(br#"{"base_url":"https://example.org","api_key":"synthetic-file-key","poll_interval_secs":12}"#)
             .unwrap();
         drop(file);
         let args = || {
@@ -153,7 +180,12 @@ mod tests {
                 path.to_str().unwrap().into(),
             ]
         };
-        let Launch::Live { base, key } = parse(args(), |_| None).unwrap() else {
+        let Launch::Live {
+            base,
+            key,
+            poll_interval,
+        } = parse(args(), |_| None).unwrap()
+        else {
             panic!()
         };
         assert_eq!(
@@ -167,6 +199,17 @@ mod tests {
             panic!()
         };
         assert_eq!(key, "synthetic-env-key");
+        assert_eq!(poll_interval, Some(Duration::from_secs(12)));
+        std::fs::write(&path, br#"{"base_url":"https://example.org","api_key":"synthetic-file-key","poll_interval_secs":0}"#).unwrap();
+        assert!(matches!(
+            parse(args(), |_| None).unwrap(),
+            Launch::Live {
+                poll_interval: None,
+                ..
+            }
+        ));
+        std::fs::write(&path, br#"{"base_url":"https://example.org","api_key":"synthetic-file-key","poll_interval_secs":-1}"#).unwrap();
+        assert!(parse(args(), |_| None).is_err());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(parse(args(), |_| None).is_err());
         std::fs::remove_file(path).unwrap();

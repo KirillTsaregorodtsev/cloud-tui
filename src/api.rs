@@ -1,4 +1,6 @@
-use crate::app::{DetailKey, Kind, Project, Resource, ResourceDetails};
+use crate::app::{
+    DetailKey, Kind, NamedId, NetworkDetail, Project, Resource, ResourceDetails, VolumeDetail,
+};
 use reqwest::{
     blocking::Client,
     header::{HeaderValue, AUTHORIZATION},
@@ -39,6 +41,26 @@ pub struct RequestLog {
     pub request_id: Option<String>,
 }
 
+pub(crate) struct InventoryPage {
+    pub rows: Vec<Resource>,
+    pub complete: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct RequestError {
+    pub message: String,
+    pub status: Option<u16>,
+}
+
+impl From<String> for RequestError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            status: None,
+        }
+    }
+}
+
 fn utc_time(time: SystemTime) -> String {
     let seconds = time
         .duration_since(UNIX_EPOCH)
@@ -55,6 +77,8 @@ fn utc_time(time: SystemTime) -> String {
 
 #[derive(Deserialize)]
 struct Page<T> {
+    #[serde(default)]
+    count: Option<usize>,
     results: Vec<T>,
 }
 
@@ -83,11 +107,15 @@ struct ResourceRow {
 
 #[derive(Deserialize)]
 struct Interface {
+    network_id: Option<String>,
+    network_name: Option<String>,
     ip_assignments: Option<Vec<InterfaceIp>>,
 }
 #[derive(Deserialize)]
 struct InterfaceIp {
     ip_address: String,
+    subnet_id: Option<String>,
+    subnet_name: Option<String>,
     floating_ip: Option<FloatingIp>,
 }
 
@@ -103,8 +131,45 @@ struct DetailsRow {
     flavor_name: Option<String>,
     updated_at: Option<String>,
     image_id: Option<String>,
+    image_name: Option<String>,
     boot_volume_id: Option<String>,
     data_volume_ids: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct VolumeRow {
+    id: String,
+    size: Option<u64>,
+    volume_type: Option<String>,
+    volume_image_metadata: Option<VolumeImage>,
+}
+
+#[derive(Deserialize)]
+struct VolumeImage {
+    image_id: Option<String>,
+    image_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NamedRow {
+    id: String,
+    name: Option<String>,
+}
+
+#[derive(Default)]
+struct StorageDetails {
+    volumes: Vec<VolumeDetail>,
+    image_id: Option<String>,
+    image_name: Option<String>,
+    issue: Option<String>,
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn resource_collection(kind: Kind) -> &'static str {
@@ -124,7 +189,7 @@ impl Api {
         Self::new_inner(base, key, false)
     }
 
-    fn new_inner(base: &str, key: &str, allow_loopback: bool) -> Result<Self, String> {
+    pub(crate) fn new_inner(base: &str, key: &str, allow_loopback: bool) -> Result<Self, String> {
         let mut base = Url::parse(base).map_err(|_| "Invalid API URL".to_string())?;
         let test_http =
             allow_loopback && base.scheme() == "http" && base.host_str() == Some("127.0.0.1");
@@ -237,37 +302,64 @@ impl Api {
         Ok(self
             .list(&path, |r: &ResourceRow| r.id.clone())?
             .into_iter()
-            .map(|r| {
-                let ip = r
-                    .interfaces
-                    .into_iter()
-                    .flatten()
-                    .flat_map(|i| i.ip_assignments.into_iter().flatten())
-                    .find_map(|a| a.ip_address.parse::<std::net::IpAddr>().ok())
-                    .map(|a| a.to_string());
-                Resource {
-                    kind,
-                    project_id,
-                    name: label(r.name).into(),
-                    region: label(r.region_id.map(|id| id.to_string())).into(),
-                    status: label(r.status.map(|s| s.to_ascii_uppercase())).into(),
-                    created_at: label(r.created_at).into(),
-                    id: label(Some(r.id)).into(),
-                    ip: label(ip).into(),
-                }
-            })
+            .map(|r| inventory_row(project_id, kind, r))
             .collect())
     }
 
-    pub fn resource_details(&self, key: &DetailKey) -> Result<ResourceDetails, String> {
-        if key.id.is_empty()
-            || key.id.len() > 128
-            || !key
-                .id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return Err("Invalid resource ID".into());
+    pub(crate) fn inventory_page(
+        &self,
+        project: u64,
+        kind: Kind,
+        offset: usize,
+    ) -> Result<InventoryPage, String> {
+        let path = format!("v1/projects/{project}/{}", resource_collection(kind));
+        let mut url = self
+            .base
+            .join(&path)
+            .map_err(|_| "Invalid inventory path".to_string())?;
+        url.query_pairs_mut()
+            .append_pair("limit", &PAGE_SIZE.to_string())
+            .append_pair("offset", &offset.to_string());
+        let page: Page<ResourceRow> = serde_json::from_slice(&self.get_bytes(url, true)?)
+            .map_err(|_| "Unexpected inventory response".to_string())?;
+        let len = page.results.len();
+        let complete = len == 0
+            || match page.count {
+                // Require a plausible total; a full page means continue when count is missing or ambiguous.
+                Some(total) if total >= offset + len => offset + len >= total,
+                _ => len < PAGE_SIZE,
+            };
+        Ok(InventoryPage {
+            complete,
+            rows: page
+                .results
+                .into_iter()
+                .map(|r| inventory_row(project, kind, r))
+                .collect(),
+        })
+    }
+
+    pub(crate) fn resource_details(
+        &self,
+        key: &DetailKey,
+    ) -> Result<ResourceDetails, RequestError> {
+        self.fetch_details(key, true)
+    }
+
+    pub(crate) fn resource_details_core(
+        &self,
+        key: &DetailKey,
+    ) -> Result<ResourceDetails, RequestError> {
+        self.fetch_details(key, false)
+    }
+
+    fn fetch_details(
+        &self,
+        key: &DetailKey,
+        enrich: bool,
+    ) -> Result<ResourceDetails, RequestError> {
+        if !valid_id(&key.id) {
+            return Err("Invalid resource ID".to_string().into());
         }
         let path = format!(
             "v1/projects/{}/{}/{}",
@@ -279,15 +371,27 @@ impl Api {
             .base
             .join(&path)
             .map_err(|_| "Invalid API path".to_string())?;
-        let row: DetailsRow = serde_json::from_slice(&self.get_bytes(url, true)?)
+        let row: DetailsRow = serde_json::from_slice(&self.read_bytes(url, true, None)?)
             .map_err(|_| "Unexpected resource details response".to_string())?;
         if row.resource.id != key.id {
-            return Err("API returned details for a different resource".into());
+            return Err("API returned details for a different resource"
+                .to_string()
+                .into());
         }
+        let storage = self.storage_details(key, &row, enrich);
         let mut ips = Vec::new();
         let mut public_ips = Vec::new();
         let interfaces = row.resource.interfaces.unwrap_or_default();
         let ports = interfaces.len();
+        let (networks, network_issue) = self.network_details(
+            key.project_id,
+            row.resource.region_id.filter(|_| enrich),
+            &interfaces,
+        );
+        let metadata_error = match (storage.issue, network_issue) {
+            (Some(a), Some(b)) => Some(format!("{a} · {b}")),
+            (a, b) => a.or(b),
+        };
         for assignment in interfaces
             .into_iter()
             .flat_map(|i| i.ip_assignments.into_iter().flatten())
@@ -313,17 +417,279 @@ impl Api {
             flavor: label(row.flavor_name),
             created_at: label(row.resource.created_at),
             updated_at: label(row.updated_at),
-            image_id: label(row.image_id),
-            boot_volume_id: label(row.boot_volume_id),
-            data_volumes: row.data_volume_ids.map_or(0, |v| v.len()),
+            image_id: label(storage.image_id),
+            image_name: label(storage.image_name),
+            volumes: storage.volumes,
+            networks,
+            metadata_error,
             ports,
             ips: ips.into_iter().map(|v| v.to_string()).collect(),
             public_ips: public_ips.into_iter().map(|v| v.to_string()).collect(),
         })
     }
 
+    fn storage_details(&self, key: &DetailKey, row: &DetailsRow, enrich: bool) -> StorageDetails {
+        let mut image_id = row.image_id.clone().filter(|id| valid_id(id));
+        let mut image_name = row
+            .image_name
+            .clone()
+            .filter(|name| !name.trim().is_empty());
+        if key.kind == Kind::BareMetal {
+            return StorageDetails {
+                image_id,
+                image_name,
+                ..StorageDetails::default()
+            };
+        }
+
+        // Boot role belongs to the instance, not to the volume's bootable flag.
+        let boot_id = row.boot_volume_id.as_deref();
+        let mut seen = HashSet::new();
+        let mut volumes: Vec<_> = boot_id
+            .into_iter()
+            .chain(row.data_volume_ids.iter().flatten().map(String::as_str))
+            .filter(|id| valid_id(id) && seen.insert(*id))
+            .map(|id| VolumeDetail {
+                id: id.to_owned(),
+                boot: Some(id) == boot_id,
+                size_gib: None,
+                volume_type: label(None),
+            })
+            .collect();
+        let mut issues = Vec::new();
+        if let Some(region) = row.resource.region_id.filter(|_| enrich) {
+            if !volumes.is_empty() {
+                match self.attached_volumes(key, region, seen) {
+                    Ok(mut found) => {
+                        for volume in &mut volumes {
+                            let Some(metadata) = found.remove(&volume.id) else {
+                                continue;
+                            };
+                            volume.size_gib = metadata.size;
+                            volume.volume_type = label(metadata.volume_type);
+                            if let (true, Some(image)) =
+                                (volume.boot, metadata.volume_image_metadata)
+                            {
+                                if let Some(boot_image_id) =
+                                    image.image_id.filter(|id| valid_id(id))
+                                {
+                                    let id = image_id.get_or_insert_with(|| boot_image_id.clone());
+                                    if *id == boot_image_id && image_name.is_none() {
+                                        image_name =
+                                            image.image_name.filter(|name| !name.trim().is_empty());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => issues.push(format!("Volume metadata: {error}")),
+                }
+            }
+            if let (Some(id), None) = (&image_id, &image_name) {
+                match self.lookup_name("images", key.project_id, region, id, Duration::from_secs(5))
+                {
+                    Ok(name) => image_name = name,
+                    Err(error) => issues.push(format!("Image metadata: {error}")),
+                }
+            }
+        }
+        let issue = (!issues.is_empty()).then(|| issues.join(" · "));
+        StorageDetails {
+            volumes,
+            image_id,
+            image_name,
+            issue,
+        }
+    }
+
+    fn attached_volumes(
+        &self,
+        key: &DetailKey,
+        region: u64,
+        ids: HashSet<&str>,
+    ) -> Result<HashMap<String, VolumeRow>, String> {
+        const LIMIT: usize = 1000;
+        let endpoint = self
+            .base
+            .join(&format!("v1/volumes/{}/{region}", key.project_id))
+            .map_err(|_| "Invalid volume path".to_string())?;
+        let mut found = HashMap::new();
+        let mut offset = 0;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for _ in 0..10 {
+            let budget = deadline.saturating_duration_since(Instant::now());
+            if budget.is_zero() {
+                break;
+            }
+            let mut url = endpoint.clone();
+            url.query_pairs_mut()
+                .append_pair("instance_id", &key.id)
+                .append_pair("limit", &LIMIT.to_string())
+                .append_pair("offset", &offset.to_string());
+            let page: Page<VolumeRow> =
+                serde_json::from_slice(&self.get_bytes_with_timeout(url, true, Some(budget))?)
+                    .map_err(|_| "Unexpected volumes response".to_string())?;
+            let len = page.results.len();
+            for volume in page.results {
+                if ids.contains(volume.id.as_str()) {
+                    found.entry(volume.id.clone()).or_insert(volume);
+                }
+            }
+            if found.len() == ids.len() || len < LIMIT {
+                break;
+            }
+            offset += len;
+        }
+        Ok(found)
+    }
+
+    fn network_details(
+        &self,
+        project: u64,
+        region: Option<u64>,
+        interfaces: &[Interface],
+    ) -> (Vec<NetworkDetail>, Option<String>) {
+        let mut networks: Vec<NetworkDetail> = Vec::new();
+        for interface in interfaces {
+            let network_id = interface.network_id.as_deref().filter(|id| valid_id(id));
+            let subnets = interface.ip_assignments.as_deref().unwrap_or_default();
+            if network_id.is_none()
+                && !subnets
+                    .iter()
+                    .any(|s| s.subnet_id.as_deref().is_some_and(valid_id))
+            {
+                continue;
+            }
+            let index = networks
+                .iter()
+                .position(|n| n.network.as_ref().map(|id| id.id.as_str()) == network_id)
+                .unwrap_or_else(|| {
+                    networks.push(NetworkDetail {
+                        network: network_id.map(|id| NamedId {
+                            id: id.into(),
+                            name: None,
+                        }),
+                        subnets: vec![],
+                    });
+                    networks.len() - 1
+                });
+            let group = &mut networks[index];
+            if let Some(network) = &mut group.network {
+                if network.name.is_none() {
+                    network.name = clean_name(interface.network_name.as_ref());
+                }
+            }
+            for subnet in subnets {
+                let Some(id) = subnet.subnet_id.as_deref().filter(|id| valid_id(id)) else {
+                    continue;
+                };
+                let name = clean_name(subnet.subnet_name.as_ref());
+                if let Some(existing) = group.subnets.iter_mut().find(|s| s.id == id) {
+                    if existing.name.is_none() {
+                        existing.name = name;
+                    }
+                } else {
+                    group.subnets.push(NamedId {
+                        id: id.into(),
+                        name,
+                    });
+                }
+            }
+        }
+
+        let Some(region) = region else {
+            return (networks, None);
+        };
+        // Never let optional names hold the whole card open through many timeouts.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut names = HashMap::new();
+        let mut issue = None;
+        for group in &networks {
+            for (collection, reference) in group
+                .network
+                .iter()
+                .map(|r| ("networks", r))
+                .chain(group.subnets.iter().map(|r| ("subnets", r)))
+            {
+                if let Some(name) = &reference.name {
+                    names.insert((collection, reference.id.clone()), Some(name.clone()));
+                }
+            }
+        }
+        let mut requests = 0;
+        for group in &mut networks {
+            for (collection, reference) in group
+                .network
+                .iter_mut()
+                .map(|r| ("networks", r))
+                .chain(group.subnets.iter_mut().map(|r| ("subnets", r)))
+            {
+                let name = names
+                    .entry((collection, reference.id.clone()))
+                    .or_insert_with(|| {
+                        let budget = deadline.saturating_duration_since(Instant::now());
+                        if requests >= 12 || budget.is_zero() {
+                            return None;
+                        }
+                        requests += 1;
+                        match self.lookup_name(collection, project, region, &reference.id, budget) {
+                            Ok(name) => name,
+                            Err(error) => {
+                                issue.get_or_insert_with(|| format!("Network metadata: {error}"));
+                                None
+                            }
+                        }
+                    });
+                if reference.name.is_none() {
+                    reference.name.clone_from(name);
+                }
+            }
+        }
+        (networks, issue)
+    }
+
+    fn lookup_name(
+        &self,
+        collection: &str,
+        project: u64,
+        region: u64,
+        id: &str,
+        timeout: Duration,
+    ) -> Result<Option<String>, String> {
+        let url = self
+            .base
+            .join(&format!("v1/{collection}/{project}/{region}/{id}"))
+            .map_err(|_| "Invalid metadata path".to_string())?;
+        let item: NamedRow =
+            serde_json::from_slice(&self.get_bytes_with_timeout(url, true, Some(timeout))?)
+                .map_err(|_| "Unexpected metadata response".to_string())?;
+        if item.id != id {
+            return Err("API returned metadata for a different ID".into());
+        }
+        Ok(clean_name(item.name.as_ref()))
+    }
+
     fn get_bytes(&self, url: Url, require_ok: bool) -> Result<Vec<u8>, String> {
-        // Log from the cloud path onward, plus only our own paging query.
+        self.get_bytes_with_timeout(url, require_ok, None)
+    }
+
+    fn get_bytes_with_timeout(
+        &self,
+        url: Url,
+        require_ok: bool,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<u8>, String> {
+        self.read_bytes(url, require_ok, timeout)
+            .map_err(|error| error.message)
+    }
+
+    fn read_bytes(
+        &self,
+        url: Url,
+        require_ok: bool,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<u8>, RequestError> {
+        // Log the cloud path and query parameters generated by this client.
         let secret = self
             .key
             .to_str()
@@ -338,21 +704,24 @@ impl Api {
             .map_or_else(|| path.to_owned(), |q| format!("{path}?{q}"))
             .replace(secret, "[redacted]");
         let started = Instant::now();
-        let response = self
+        let request = self
             .client
             .get(url)
             .header(AUTHORIZATION, self.key.clone())
-            .header("Accept", "application/json")
-            .send()
-            .map_err(|e| {
-                let error = if e.is_timeout() {
-                    "Request timed out"
-                } else {
-                    "Could not reach API (network or TLS error)"
-                };
-                self.log_request(None, error.into(), target.clone(), started.elapsed(), None);
-                error.to_string()
-            })?;
+            .header("Accept", "application/json");
+        let request = match timeout {
+            Some(timeout) => request.timeout(timeout),
+            None => request,
+        };
+        let response = request.send().map_err(|e| {
+            let error = if e.is_timeout() {
+                "Request timed out"
+            } else {
+                "Could not reach API (network or TLS error)"
+            };
+            self.log_request(None, error.into(), target.clone(), started.elapsed(), None);
+            error.to_string()
+        })?;
         let status = response.status();
         if status != reqwest::StatusCode::OK {
             self.unexpected_status.store(true, Ordering::Relaxed);
@@ -386,12 +755,15 @@ impl Api {
             None => http.clone(),
         };
         self.log_request(Some(status.as_u16()), http, target, started.elapsed(), id);
-        read.map_err(|_| "Could not read API response".to_string())?;
         if !status.is_success() || (require_ok && status != reqwest::StatusCode::OK) {
-            return Err(outcome);
+            return Err(RequestError {
+                message: outcome,
+                status: Some(status.as_u16()),
+            });
         }
+        read.map_err(|_| "Could not read API response".to_string())?;
         if bytes.len() as u64 > MAX_BODY {
-            return Err("API response exceeds 8 MiB".into());
+            return Err("API response exceeds 8 MiB".to_string().into());
         }
         Ok(bytes)
     }
@@ -434,6 +806,31 @@ impl Api {
     }
 }
 
+fn inventory_row(project_id: u64, kind: Kind, r: ResourceRow) -> Resource {
+    let ip = r
+        .interfaces
+        .into_iter()
+        .flatten()
+        .flat_map(|i| i.ip_assignments.into_iter().flatten())
+        .find_map(|a| a.ip_address.parse::<std::net::IpAddr>().ok())
+        .map(|a| a.to_string());
+    Resource {
+        kind,
+        project_id,
+        name: label(r.name).into(),
+        region: label(r.region_id.map(|id| id.to_string())).into(),
+        status: label(r.status.map(|s| s.to_ascii_uppercase())).into(),
+        created_at: label(r.created_at).into(),
+        id: label(Some(r.id)).into(),
+        ip: label(ip).into(),
+    }
+}
+
+fn clean_name(value: Option<&String>) -> Option<String> {
+    let name = label(value.cloned());
+    (name != "—").then_some(name)
+}
+
 fn label(value: Option<String>) -> String {
     let text: String = value
         .unwrap_or_default()
@@ -449,13 +846,15 @@ fn label(value: Option<String>) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::thread;
 
-    fn mock(routes: Vec<(&'static str, u16, &'static str)>) -> (String, thread::JoinHandle<()>) {
+    pub(crate) fn mock(
+        routes: Vec<(&'static str, u16, &'static str)>,
+    ) -> (String, thread::JoinHandle<()>) {
         let socket = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", socket.local_addr().unwrap());
         let task = thread::spawn(move || {
@@ -543,6 +942,31 @@ mod tests {
         assert!(client.projects().is_ok());
         assert!(!client.has_unexpected_status());
         task.join().unwrap();
+    }
+
+    #[test]
+    fn auto_inventory_fetches_one_page_and_respects_total_count() {
+        let (url, server) = mock(vec![
+            (
+                "/cloud/v1/projects/7/instances?limit=100&offset=0",
+                200,
+                r#"{"count":2,"results":[{"id":"vm-1"}]}"#,
+            ),
+            (
+                "/cloud/v1/projects/7/instances?limit=100&offset=1",
+                200,
+                r#"{"count":2,"results":[{"id":"vm-2"}]}"#,
+            ),
+        ]);
+        let api = Api::new_inner(&url, "synthetic-test-key", true).unwrap();
+        let first = api.inventory_page(7, Kind::Vm, 0).unwrap();
+        assert!(!first.complete);
+        assert_eq!(first.rows[0].id, "vm-1");
+        assert_eq!(api.request_logs().len(), 1);
+        let second = api.inventory_page(7, Kind::Vm, 1).unwrap();
+        assert!(second.complete);
+        assert_eq!(second.rows[0].id, "vm-2");
+        server.join().unwrap();
     }
 
     #[test]
@@ -657,7 +1081,9 @@ mod tests {
             })
             .unwrap();
         assert_eq!(vm.flavor, "g3");
-        assert_eq!(vm.data_volumes, 1);
+        assert_eq!(vm.volumes.len(), 1);
+        assert_eq!(vm.volumes[0].id, "volume-1");
+        assert_eq!(vm.volumes[0].size_gib, None);
         assert_eq!(vm.ips, ["192.0.2.8"]);
         assert_eq!(vm.public_ips, ["203.0.113.9"]);
         let bm = client
@@ -674,6 +1100,164 @@ mod tests {
             .request_logs()
             .iter()
             .all(|log| !log.uri.contains('?')));
+        task.join().unwrap();
+    }
+
+    #[test]
+    fn vm_detail_batch_reads_attached_volumes_then_resolves_missing_image_name() {
+        let (url, task) = mock(vec![
+            (
+                "/proxy/cloud/v1/projects/7/instances/vm-1",
+                200,
+                r#"{"id":"vm-1","region_id":12,"boot_volume_id":"boot-1","data_volume_ids":["data-1","boot-1","data-1"]}"#,
+            ),
+            (
+                "/proxy/cloud/v1/volumes/7/12?instance_id=vm-1&limit=1000&offset=0",
+                200,
+                r#"{"results":[{"id":"unrelated","size":4},{"id":"data-1","size":100,"volume_type":"standard","bootable":true,"volume_image_metadata":{"image_id":"wrong-image","image_name":"Wrong"}},{"id":"boot-1","size":25,"volume_type":"ssd_hiiops","volume_image_metadata":{"image_id":"image-1"}}]}"#,
+            ),
+            (
+                "/proxy/cloud/v1/images/7/12/image-1",
+                200,
+                r#"{"id":"image-1","name":"Ubuntu 24.04"}"#,
+            ),
+        ]);
+        let client =
+            Api::new_inner(&format!("{url}/proxy/cloud"), "synthetic-test-key", true).unwrap();
+        let vm = client
+            .resource_details(&DetailKey {
+                project_id: 7,
+                kind: Kind::Vm,
+                id: "vm-1".into(),
+            })
+            .unwrap();
+        assert_eq!(vm.image_id, "image-1");
+        assert_eq!(vm.image_name, "Ubuntu 24.04");
+        assert_eq!(vm.volumes.len(), 2);
+        assert_eq!(
+            (
+                &*vm.volumes[0].id,
+                vm.volumes[0].boot,
+                vm.volumes[0].size_gib,
+                &*vm.volumes[0].volume_type
+            ),
+            ("boot-1", true, Some(25), "ssd_hiiops")
+        );
+        assert_eq!(
+            (
+                &*vm.volumes[1].id,
+                vm.volumes[1].boot,
+                vm.volumes[1].size_gib,
+                &*vm.volumes[1].volume_type
+            ),
+            ("data-1", false, Some(100), "standard")
+        );
+        assert_eq!(client.request_logs().len(), 3);
+        task.join().unwrap();
+    }
+
+    #[test]
+    fn missing_volume_metadata_keeps_boot_and_data_ids_and_explicit_image() {
+        let (url, task) = mock(vec![
+            (
+                "/cloud/v1/projects/7/instances/vm-1",
+                200,
+                r#"{"id":"vm-1","region_id":12,"boot_volume_id":"boot-1","data_volume_ids":["data-1"],"image_id":"image-1","image_name":"Ubuntu"}"#,
+            ),
+            (
+                "/cloud/v1/volumes/7/12?instance_id=vm-1&limit=1000&offset=0",
+                403,
+                r#"{"request_id":"test-v403"}"#,
+            ),
+        ]);
+        let client = Api::new_inner(&url, "synthetic-test-key", true).unwrap();
+        let vm = client
+            .resource_details(&DetailKey {
+                project_id: 7,
+                kind: Kind::Vm,
+                id: "vm-1".into(),
+            })
+            .unwrap();
+        assert_eq!(
+            vm.volumes
+                .iter()
+                .map(|v| (v.id.as_str(), v.boot, v.size_gib))
+                .collect::<Vec<_>>(),
+            [("boot-1", true, None), ("data-1", false, None)]
+        );
+        assert_eq!(
+            (vm.image_id.as_str(), vm.image_name.as_str()),
+            ("image-1", "Ubuntu")
+        );
+        assert!(vm.metadata_error.as_deref().unwrap().contains("test-v403"));
+        assert_eq!(client.request_logs().len(), 2);
+        task.join().unwrap();
+    }
+
+    #[test]
+    fn detail_batch_resolves_distinct_networks_and_subnets_without_losing_missing_ids() {
+        let (url, task) = mock(vec![
+            (
+                "/cloud/v1/projects/7/baremetal/servers/bm-1",
+                200,
+                r#"{
+              "id":"bm-1","region_id":12,"interfaces":[
+                {"network_id":"net-1","ip_assignments":[{"ip_address":"192.0.2.4","subnet_id":"subnet-1"}]},
+                {"network_id":"net-1","ip_assignments":[
+                  {"ip_address":"192.0.2.5","subnet_id":"subnet-1"},
+                  {"ip_address":"192.0.2.6","subnet_id":"subnet-2"}]},
+                {"network_id":"net-2","network_name":"Already named"}
+              ]
+            }"#,
+            ),
+            (
+                "/cloud/v1/networks/7/12/net-1",
+                200,
+                r#"{"id":"net-1","name":"QA private"}"#,
+            ),
+            (
+                "/cloud/v1/subnets/7/12/subnet-1",
+                200,
+                r#"{"id":"subnet-1","name":"QA IPv4"}"#,
+            ),
+            (
+                "/cloud/v1/subnets/7/12/subnet-2",
+                404,
+                r#"{"request_id":"test-s404"}"#,
+            ),
+        ]);
+        let client = Api::new_inner(&url, "synthetic-test-key", true).unwrap();
+        let result = client
+            .resource_details(&DetailKey {
+                project_id: 7,
+                kind: Kind::BareMetal,
+                id: "bm-1".into(),
+            })
+            .unwrap();
+        assert_eq!(result.ips, ["192.0.2.4", "192.0.2.5", "192.0.2.6"]);
+        assert_eq!(result.networks.len(), 2);
+        let net = result.networks[0].network.as_ref().unwrap();
+        assert_eq!(
+            (net.id.as_str(), net.name.as_deref()),
+            ("net-1", Some("QA private"))
+        );
+        assert_eq!(result.networks[0].subnets.len(), 2);
+        assert_eq!(
+            result.networks[0].subnets[0].name.as_deref(),
+            Some("QA IPv4")
+        );
+        assert_eq!(result.networks[0].subnets[1].id, "subnet-2");
+        assert_eq!(result.networks[0].subnets[1].name, None);
+        assert!(result
+            .metadata_error
+            .as_deref()
+            .unwrap()
+            .contains("test-s404"));
+        assert_eq!(
+            result.networks[1].network.as_ref().unwrap().name.as_deref(),
+            Some("Already named")
+        );
+        assert_eq!(client.request_logs().len(), 4);
         task.join().unwrap();
     }
 

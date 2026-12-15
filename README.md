@@ -93,7 +93,11 @@ Configuration precedence:
   environment or a private file: arguments can be visible in process lists or
   shell history.
 
-An explicit JSON file may contain `base_url` and `api_key`. Keep it outside the
+- Automatic polling: `poll_interval_secs` in `--config` (default `5`; use
+  `0` to disable). For example, use `{"poll_interval_secs": 10}` with the URL
+  and key supplied through the environment.
+
+An explicit JSON file may contain `base_url`, `api_key`, and `poll_interval_secs`. Keep it outside the
 checkout, with permissions `0600`, and pass `--config /path/to/cloud-tui.json`.
 Do not paste, log, or commit real credentials.
 
@@ -127,6 +131,20 @@ other than validated request IDs, credentials, or response bodies are shown.
 Select a resource and press **Enter** to load its detailed card in live mode.
 Press Enter again to refresh, Page Up/Down to scroll, or Esc to return to the
 summary. A refresh keeps the last successful details if the request fails.
-The UI starts at most one detail GET per second across both tabs and silently
-drops duplicate presses while the selected resource's request is in flight.
+The UI starts at most one detail batch per second across both tabs and silently
+drops duplicate presses while the selected resource's batch is in flight.
+VM details show each attached volume's ID, size, type, and boot/data role.
+One filtered volume list enriches the IDs reported by the VM (with paging
+if needed). The image name comes from the boot volume's metadata or an
+image lookup if only the ID is available. Networks and subnets show names
+and IDs alongside the existing IP information for VM and Bare Metal.
+Missing optional metadata leaves IDs visible. Names already present in the
+details response do not require extra requests.
+Live polling sends at most one background request per interval and targets
+only the selected project and tab. With an open details card it alternates
+between the inventory and the selected resource. Large lists use one page
+per inventory tick; the old list stays visible until the new one is complete.
+Polling the resource updates core details and reuses related metadata by ID;
+press Enter for a full metadata refresh. If the resource disappears from the
+list or the details API returns 404, the app closes the card and returns to the list.
 The API is read-only; resource payloads and credentials are not logged.

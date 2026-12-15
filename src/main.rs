@@ -29,11 +29,15 @@ fn main() -> io::Result<()> {
             return Ok(());
         }
         Launch::Demo => (App::default(), None),
-        Launch::Live { base, key } => {
+        Launch::Live {
+            base,
+            key,
+            poll_interval,
+        } => {
             let api = Api::new(&base, &key).map_err(io::Error::other)?;
             let mut app = App::live();
             app.api_origin = Some(api.origin());
-            (app, Some(Live::new(api)))
+            (app, Some(Live::new(api, poll_interval)))
         }
     };
     if let Some(live) = &mut live {
@@ -155,13 +159,20 @@ fn draw_content(frame: &mut Frame, app: &App, elapsed: Duration) {
     } else if app.api_unexpected_status
         || app.project_error.is_some()
         || app.regions_error
-        || app.active_detail().is_some_and(|view| view.error.is_some())
+        || app.active_detail().is_some_and(|view| {
+            view.error.is_some()
+                || view
+                    .payload
+                    .as_ref()
+                    .is_some_and(|data| data.metadata_error.is_some())
+        })
         || app.errors.iter().any(Option::is_some)
     {
         Color::Red
     } else if app.project_loading
         || app.regions_loading
         || app.detail_requests_active
+        || app.auto_poll_active
         || app.loading.iter().any(|&loading| loading)
     {
         Color::Yellow
@@ -362,7 +373,13 @@ fn draw_content(frame: &mut Frame, app: &App, elapsed: Duration) {
                 widths,
             )
             .header(Row::new(headers).fg(Color::DarkGray))
-            .block(Block::default().borders(Borders::ALL).title(" Inventory "))
+            .block(Block::default().borders(Borders::ALL).title(
+                if app.errors[app.kind.slot()].is_some() {
+                    " Inventory · stale ".yellow()
+                } else {
+                    " Inventory ".into()
+                },
+            ))
             .row_highlight_style(
                 Style::default()
                     .bg(Color::DarkGray)
@@ -434,29 +451,26 @@ fn draw_content(frame: &mut Frame, app: &App, elapsed: Duration) {
     }
 
     if let Some(log_area) = log_area {
-        let rows = if app.request_logs.is_empty() {
-            vec![Line::from(if app.live {
-                " No completed requests yet."
-            } else {
-                " Offline demo: no API requests."
-            })]
-        } else {
-            app.request_logs
-                .iter()
-                .rev()
-                .take(log_area.height.saturating_sub(2) as usize)
-                .map(request_log_line)
-                .collect()
-        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(" HTTP requests · UTC · newest first ");
         frame.render_widget(Clear, log_area);
-        frame.render_widget(
-            Paragraph::new(rows).wrap(Wrap { trim: false }).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" HTTP requests · UTC · newest first "),
-            ),
-            log_area,
-        );
+        if app.request_logs.is_empty() {
+            frame.render_widget(
+                Paragraph::new(if app.live {
+                    " No completed requests yet."
+                } else {
+                    " Offline demo: no API requests."
+                })
+                .block(block),
+                log_area,
+            );
+        } else {
+            frame.render_widget(
+                request_log_table(&app.request_logs, block.inner(log_area)).block(block),
+                log_area,
+            );
+        }
     }
 
     let keys = if app.project_picker.is_some() {
@@ -557,6 +571,9 @@ fn detail_lines<'a>(
             lines.push(Line::from(error.as_str().light_red()));
         }
     }
+    if let Some(error) = data.and_then(|details| details.metadata_error.as_deref()) {
+        lines.push(Line::from(error.yellow()));
+    }
     let field = |name: &'static str, value: String| Line::from(vec![name.gray(), Span::raw(value)]);
     let region_id = data.and_then(|d| d.region_id);
     let region = region_id.map_or_else(|| row.region.to_string(), |id| id.to_string());
@@ -600,14 +617,50 @@ fn detail_lines<'a>(
                     data.public_ips.join(", ")
                 },
             ),
-            Line::default(),
-            Line::from("STORAGE".cyan().bold()),
-            field("Image    ", data.image_id.clone()),
         ]);
-        if row.kind == Kind::Vm {
-            lines.push(field("Boot vol ", data.boot_volume_id.clone()));
-            lines.push(field("Data vols", format!(" {}", data.data_volumes)));
+        for group in &data.networks {
+            if let Some(network) = &group.network {
+                lines.push(field(
+                    "Network  ",
+                    network.name.clone().unwrap_or_else(|| "—".into()),
+                ));
+                lines.push(field("  ID     ", network.id.clone()));
+            }
+            for subnet in &group.subnets {
+                lines.push(field(
+                    "Subnet   ",
+                    subnet.name.clone().unwrap_or_else(|| "—".into()),
+                ));
+                lines.push(field("  ID     ", subnet.id.clone()));
+            }
         }
+        lines.push(Line::default());
+        if row.kind == Kind::Vm {
+            lines.push(Line::from("VOLUMES".cyan().bold()));
+            if data.volumes.is_empty() {
+                lines.push(Line::from("No attached volumes".dark_gray()));
+            }
+            for volume in &data.volumes {
+                let size = volume
+                    .size_gib
+                    .map_or_else(|| "—".into(), |size| format!("{size} GiB"));
+                lines.push(Line::from(vec![
+                    if volume.boot {
+                        "Boot".light_green().bold()
+                    } else {
+                        "Data".gray()
+                    },
+                    Span::raw(format!("  {size} · {}", volume.volume_type)),
+                ]));
+                lines.push(field("ID       ", volume.id.clone()));
+            }
+            lines.push(Line::default());
+        }
+        lines.extend([
+            Line::from("IMAGE".cyan().bold()),
+            field("Name     ", data.image_name.clone()),
+            field("ID       ", data.image_id.clone()),
+        ]);
     } else {
         lines.push(field("IP       ", row.ip.to_string()));
         lines.push(field("Created  ", row.created_at.to_string()));
@@ -615,7 +668,76 @@ fn detail_lines<'a>(
     lines
 }
 
-fn request_log_line(entry: &RequestLog) -> Line<'_> {
+fn request_log_table(entries: &[RequestLog], area: Rect) -> Table<'_> {
+    const SPACING: u16 = 2;
+    let rows: Vec<_> = entries
+        .iter()
+        .rev()
+        .take(usize::from(area.height))
+        .collect();
+    let width = area.width.saturating_sub(4 * SPACING);
+    let duration_width = rows
+        .iter()
+        .map(|r| format!("{} ms", r.elapsed_ms).len() as u16)
+        .max()
+        .unwrap_or(4)
+        .min(width.saturating_sub(20));
+    let status_width = rows
+        .iter()
+        .map(|r| Line::from(r.outcome.as_str()).width() as u16 + 4)
+        .max()
+        .unwrap_or(12)
+        .min(16)
+        .min(width.saturating_sub(duration_width + 16));
+    let flexible = width.saturating_sub(8 + duration_width + status_width);
+    // Leave room for the start of the URI. Compact IDs only if they won't fit beside it.
+    let longest_id = rows
+        .iter()
+        .filter_map(|r| r.request_id.as_ref())
+        .map(String::len)
+        .max()
+        .unwrap_or(1) as u16;
+    let id_budget = flexible.saturating_sub(10);
+    let show_id_label = id_budget >= longest_id + 11;
+    let id_width = (longest_id + if show_id_label { 11 } else { 0 }).min(id_budget);
+    let uri_width = flexible.saturating_sub(id_width);
+    let table_rows = rows.into_iter().map(|entry| {
+        let mut cells = request_log_lines(entry);
+        if cells[2].width() > usize::from(uri_width) && uri_width > 0 {
+            // Reserve the last cell for the truncation marker, without losing URI color.
+            let mut remaining = usize::from(uri_width - 1);
+            for span in &mut cells[2].spans {
+                let cut = span
+                    .content
+                    .char_indices()
+                    .nth(remaining)
+                    .map_or(span.content.len(), |(i, _)| i);
+                span.content = span.content[..cut].to_owned().into();
+                remaining -= span.content.chars().count();
+            }
+            cells[2].spans.push("…".dark_gray());
+        }
+        if let Some(id) = &entry.request_id {
+            let cap = usize::from(id_width);
+            if show_id_label {
+                cells[4].spans.insert(0, "request_id ".dark_gray());
+            } else if id.len() > cap && cap > 0 {
+                // Request IDs are validated as ASCII by the API client.
+                let tail = (cap - 1).min(4);
+                cells[4].spans[0].content =
+                    format!("{}…{}", &id[..cap - 1 - tail], &id[id.len() - tail..]).into();
+            }
+        }
+        Row::new(cells.map(Cell::from))
+    });
+    Table::new(
+        table_rows,
+        [8, status_width, uri_width, duration_width, id_width].map(Constraint::Length),
+    )
+    .column_spacing(SPACING)
+}
+
+fn request_log_lines(entry: &RequestLog) -> [Line<'_>; 5] {
     let status_color = match entry.status {
         Some(200..=299) => Color::LightGreen,
         Some(400..=499) => Color::Rgb(255, 156, 73),
@@ -629,29 +751,24 @@ fn request_log_line(entry: &RequestLog) -> Line<'_> {
     };
     let (path, query) = entry.uri.split_once('?').unwrap_or((&entry.uri, ""));
     let (prefix, endpoint) = path.rsplit_once('/').unwrap_or(("", path));
-    let mut spans = vec![
-        entry.time_utc.as_str().gray(),
-        " · ".dark_gray(),
-        "GET ".light_green().bold(),
-        entry.outcome.as_str().fg(status_color).bold(),
-        " · ".dark_gray(),
-    ];
+    let mut uri = vec![];
     if !prefix.is_empty() {
-        spans.push(prefix.gray());
-        spans.push("/".gray());
+        uri.extend([prefix.gray(), "/".gray()]);
     }
-    spans.push(endpoint.light_magenta());
+    uri.push(endpoint.light_magenta());
     if !query.is_empty() {
-        spans.push("?".dark_gray());
-        spans.push(query.cyan());
+        uri.extend(["?".dark_gray(), query.cyan()]);
     }
-    spans.extend([
-        " · ".dark_gray(),
-        format!("{} ms", entry.elapsed_ms).fg(duration_color),
-        " · request_id ".dark_gray(),
-        entry.request_id.as_deref().unwrap_or("—").light_yellow(),
-    ]);
-    Line::from(spans)
+    [
+        Line::from(entry.time_utc.as_str().gray()),
+        Line::from(vec![
+            "GET ".light_green().bold(),
+            entry.outcome.as_str().fg(status_color).bold(),
+        ]),
+        Line::from(uri),
+        Line::from(format!("{} ms", entry.elapsed_ms).fg(duration_color)).right_aligned(),
+        Line::from(entry.request_id.as_deref().unwrap_or("—").light_yellow()).right_aligned(),
+    ]
 }
 
 fn short_id(id: &str) -> String {
@@ -743,6 +860,125 @@ mod tests {
     }
 
     #[test]
+    fn vm_card_keeps_ips_and_displays_networks_volumes_and_image_separately() {
+        use cloud_tui::app::{DetailKey, NamedId, NetworkDetail, ResourceDetails, VolumeDetail};
+        let app = App::default();
+        let row = app.selected().unwrap();
+        let view = DetailView {
+            key: DetailKey::from(row),
+            loading: false,
+            error: None,
+            payload: Some(ResourceDetails {
+                name: "Fixture VM".into(),
+                status: "ACTIVE".into(),
+                region_id: Some(12),
+                flavor: "g3".into(),
+                created_at: "—".into(),
+                updated_at: "—".into(),
+                image_id: "image-1".into(),
+                image_name: "Ubuntu 24.04".into(),
+                metadata_error: None,
+                networks: vec![NetworkDetail {
+                    network: Some(NamedId {
+                        id: "net-1".into(),
+                        name: Some("Private".into()),
+                    }),
+                    subnets: vec![NamedId {
+                        id: "subnet-1".into(),
+                        name: Some("IPv4".into()),
+                    }],
+                }],
+                volumes: vec![
+                    VolumeDetail {
+                        id: "boot-1".into(),
+                        boot: true,
+                        size_gib: Some(25),
+                        volume_type: "ssd_hiiops".into(),
+                    },
+                    VolumeDetail {
+                        id: "data-1".into(),
+                        boot: false,
+                        size_gib: Some(100),
+                        volume_type: "standard".into(),
+                    },
+                ],
+                ports: 1,
+                ips: vec!["192.0.2.8".into()],
+                public_ips: vec!["203.0.113.9".into()],
+            }),
+        };
+        let rendered = detail_lines(&app, row, Some(&view))
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for text in [
+            "IPs      192.0.2.8",
+            "Floating 203.0.113.9",
+            "Network  Private",
+            "Subnet   IPv4",
+            "net-1",
+            "subnet-1",
+            "Boot  25 GiB · ssd_hiiops",
+            "ID       boot-1",
+            "Data  100 GiB · standard",
+            "ID       data-1",
+            "IMAGE\nName     Ubuntu 24.04\nID       image-1",
+        ] {
+            assert!(rendered.contains(text), "missing {text} in {rendered}");
+        }
+        assert!(rendered.find("NETWORK").unwrap() < rendered.find("VOLUMES").unwrap());
+        assert!(rendered.find("VOLUMES").unwrap() < rendered.find("IMAGE").unwrap());
+        assert!(!rendered.contains("STORAGE"));
+    }
+
+    #[test]
+    fn log_columns_keep_duration_and_request_ids_at_fixed_right_edges() {
+        let mut app = App {
+            show_logs: true,
+            ..App::default()
+        };
+        let mut first = RequestLog {
+            time_utc: "15:44:33".into(),
+            uri: "cloud/v1/projects/7/baremetal/servers?limit=100&offset=0".into(),
+            status: Some(404),
+            outcome: "HTTP 404".into(),
+            elapsed_ms: 1200,
+            request_id: Some("a6c24d16-172e-41ec-a035-377f3aa0c72f".into()),
+        };
+        app.request_logs.push(first.clone());
+        first.time_utc = "15:44:34".into();
+        first.uri = "cloud/v1/regions".into();
+        first.status = Some(200);
+        first.outcome = "HTTP 200".into();
+        first.elapsed_ms = 5;
+        first.request_id = Some("req-2".into());
+        app.request_logs.push(first);
+
+        for width in [65, 140] {
+            let screen = lines(&app, Duration::ZERO, width, 24);
+            let a = screen
+                .iter()
+                .find(|line| line.contains("15:44:33"))
+                .unwrap();
+            let b = screen
+                .iter()
+                .find(|line| line.contains("15:44:34"))
+                .unwrap();
+            let column =
+                |line: &str, needle: &str| line[..line.find(needle).unwrap()].chars().count();
+            assert_eq!(column(a, "15:44:33"), column(b, "15:44:34"));
+            assert_eq!(column(a, "GET HTTP"), column(b, "GET HTTP"));
+            assert_eq!(column(a, "cloud"), column(b, "cloud"));
+            assert_eq!(column(a, " ms"), column(b, " ms"));
+            assert!(a.ends_with("c72f│") && b.ends_with("req-2│"), "{a}\n{b}");
+            if width == 140 {
+                assert!(a.contains("a6c24d16-172e-41ec-a035-377f3aa0c72f"));
+            }
+        }
+    }
+
+    #[test]
     fn log_line_orders_fields_and_colors_status_and_uri() {
         let mut entry = RequestLog {
             time_utc: "15:44:33".into(),
@@ -752,34 +988,35 @@ mod tests {
             elapsed_ms: 555,
             request_id: Some("sample-id".into()),
         };
-        let line = request_log_line(&entry);
-        let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        let row = request_log_lines(&entry);
+        let plain = row.each_ref().map(|cell| cell.to_string());
         assert_eq!(
             plain,
-            "15:44:33 · GET HTTP 404 · cloud/v1/projects?limit=100 · 555 ms · request_id sample-id"
+            [
+                "15:44:33",
+                "GET HTTP 404",
+                "cloud/v1/projects?limit=100",
+                "555 ms",
+                "sample-id"
+            ]
         );
-        assert_eq!(line.spans[3].style.fg, Some(Color::Rgb(255, 156, 73)));
-        assert_eq!(line.spans[7].style.fg, Some(Color::LightMagenta));
-        assert_eq!(line.spans[9].style.fg, Some(Color::Cyan));
-        assert_eq!(line.spans[11].style.fg, Some(Color::LightGreen));
-        assert_eq!(
-            line.spans.last().unwrap().style.fg,
-            Some(Color::LightYellow)
-        );
+        assert_eq!(row[1].spans[1].style.fg, Some(Color::Rgb(255, 156, 73)));
+        assert_eq!(row[2].spans[2].style.fg, Some(Color::LightMagenta));
+        assert_eq!(row[2].spans[4].style.fg, Some(Color::Cyan));
+        assert_eq!(row[3].spans[0].style.fg, Some(Color::LightGreen));
+        assert_eq!(row[4].spans[0].style.fg, Some(Color::LightYellow));
         entry.status = Some(200);
-        entry.outcome = "HTTP 200".into();
         assert_eq!(
-            request_log_line(&entry).spans[3].style.fg,
+            request_log_lines(&entry)[1].spans[1].style.fg,
             Some(Color::LightGreen)
         );
         entry.status = Some(503);
-        entry.outcome = "HTTP 503".into();
         entry.elapsed_ms = 781;
         entry.request_id = None;
-        let line = request_log_line(&entry);
-        assert_eq!(line.spans[3].style.fg, Some(Color::LightRed));
-        assert_eq!(line.spans[11].style.fg, Some(Color::Yellow));
-        assert_eq!(line.spans.last().unwrap().content, "—");
+        let row = request_log_lines(&entry);
+        assert_eq!(row[1].spans[1].style.fg, Some(Color::LightRed));
+        assert_eq!(row[3].spans[0].style.fg, Some(Color::Yellow));
+        assert_eq!(row[4].spans[0].content, "—");
     }
 
     #[test]

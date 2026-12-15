@@ -60,11 +60,30 @@ pub struct ResourceDetails {
     pub created_at: String,
     pub updated_at: String,
     pub image_id: String,
-    pub boot_volume_id: String,
-    pub data_volumes: usize,
+    pub image_name: String,
+    pub volumes: Vec<VolumeDetail>,
+    pub metadata_error: Option<String>,
+    pub networks: Vec<NetworkDetail>,
     pub ports: usize,
     pub ips: Vec<String>,
     pub public_ips: Vec<String>,
+}
+
+pub struct NetworkDetail {
+    pub network: Option<NamedId>,
+    pub subnets: Vec<NamedId>,
+}
+
+pub struct NamedId {
+    pub id: String,
+    pub name: Option<String>,
+}
+
+pub struct VolumeDetail {
+    pub id: String,
+    pub boot: bool,
+    pub size_gib: Option<u64>,
+    pub volume_type: String,
 }
 
 pub struct DetailView {
@@ -150,6 +169,7 @@ pub struct App {
     pub detail_view: Option<DetailView>,
     pub detail_scroll: u16,
     pub detail_requests_active: bool,
+    pub auto_poll_active: bool,
     pub show_logs: bool,
     pub request_logs: Vec<RequestLog>,
     pub notice: &'static str,
@@ -205,6 +225,7 @@ impl App {
             detail_view: None,
             detail_scroll: 0,
             detail_requests_active: false,
+            auto_poll_active: false,
             show_logs: false,
             request_logs: vec![],
             notice: "",
@@ -229,7 +250,11 @@ impl App {
         if self.loading[slot] {
             return Some(("Loading resources…", false));
         }
-        self.errors[slot].as_deref().map(|error| (error, true))
+        if self.visible().is_empty() {
+            self.errors[slot].as_deref().map(|error| (error, true))
+        } else {
+            None
+        }
     }
 
     pub fn keystone_name(&self, resource: &Resource) -> &str {
