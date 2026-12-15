@@ -27,6 +27,7 @@ pub struct Resource {
     pub created_at: Cow<'static, str>,
     pub id: Cow<'static, str>,
     pub ip: Cow<'static, str>,
+    pub tags: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -65,13 +66,14 @@ pub struct ResourceDetails {
     pub metadata_error: Option<String>,
     pub networks: Vec<NetworkDetail>,
     pub ports: usize,
-    pub ips: Vec<String>,
-    pub public_ips: Vec<String>,
 }
 
+#[derive(Default)]
 pub struct NetworkDetail {
     pub network: Option<NamedId>,
-    pub subnets: Vec<NamedId>,
+    pub subnet_ids: Vec<String>,
+    pub ips: Vec<String>,
+    pub floating_ips: Vec<String>,
 }
 
 pub struct NamedId {
@@ -104,6 +106,7 @@ macro_rules! demo {
             created_at: Cow::Borrowed("2025-01-01T10:00:00Z"),
             id: Cow::Borrowed(concat!("00000000-0000-4000-8000-0000000000", $n)),
             ip: Cow::Borrowed($ip),
+            tags: Vec::new(),
         }
     };
 }
@@ -396,16 +399,18 @@ impl App {
                     self.index = next;
                 }
             }
-            KeyCode::PageUp if self.detail => {
-                self.detail_scroll = self.detail_scroll.saturating_sub(4)
-            }
+            KeyCode::PageUp => self.detail_scroll = self.detail_scroll.saturating_sub(4),
             KeyCode::PageDown if self.detail => {
                 self.detail_scroll = self.detail_scroll.saturating_add(4).min(32)
+            }
+            KeyCode::PageDown if self.selected().is_some_and(|row| !row.tags.is_empty()) => {
+                self.detail_scroll = self.detail_scroll.saturating_add(4)
             }
             KeyCode::Enter if self.selected().is_some() && self.live => return Action::LoadDetail,
             KeyCode::Enter if self.selected().is_some() => self.detail = !self.detail,
             KeyCode::Esc if self.detail => self.close_detail(),
             KeyCode::Esc => {
+                self.detail_scroll = 0;
                 self.query.clear();
                 self.index = 0;
             }

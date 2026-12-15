@@ -136,8 +136,11 @@ drops duplicate presses while the selected resource's batch is in flight.
 VM details show each attached volume's ID, size, type, and boot/data role.
 One filtered volume list enriches the IDs reported by the VM (with paging
 if needed). The image name comes from the boot volume's metadata or an
-image lookup if only the ID is available. Networks and subnets show names
-and IDs alongside the existing IP information for VM and Bare Metal.
+image lookup if only the ID is available. VM and Bare Metal details group IPs and floating IPs by network, alongside
+the network name, network ID, and subnet IDs.
+The selection pane shows customer tags in a separate `TAGS` section for both VM
+and Bare Metal, one tag per line, using the existing inventory response. Use
+PgUp/PgDn to scroll the preview when needed.
 Missing optional metadata leaves IDs visible. Names already present in the
 details response do not require extra requests.
 Live polling sends at most one background request per interval and targets

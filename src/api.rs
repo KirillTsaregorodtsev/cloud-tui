@@ -9,7 +9,7 @@ use reqwest::{
 };
 use serde::{de::DeserializeOwned, Deserialize};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     io::Read,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -103,6 +103,7 @@ struct ResourceRow {
     created_at: Option<String>,
     status: Option<String>,
     interfaces: Option<Vec<Interface>>,
+    tags: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -115,7 +116,6 @@ struct Interface {
 struct InterfaceIp {
     ip_address: String,
     subnet_id: Option<String>,
-    subnet_name: Option<String>,
     floating_ip: Option<FloatingIp>,
 }
 
@@ -379,8 +379,6 @@ impl Api {
                 .into());
         }
         let storage = self.storage_details(key, &row, enrich);
-        let mut ips = Vec::new();
-        let mut public_ips = Vec::new();
         let interfaces = row.resource.interfaces.unwrap_or_default();
         let ports = interfaces.len();
         let (networks, network_issue) = self.network_details(
@@ -392,24 +390,6 @@ impl Api {
             (Some(a), Some(b)) => Some(format!("{a} · {b}")),
             (a, b) => a.or(b),
         };
-        for assignment in interfaces
-            .into_iter()
-            .flat_map(|i| i.ip_assignments.into_iter().flatten())
-        {
-            if let Ok(ip) = assignment.ip_address.parse::<std::net::IpAddr>() {
-                if ips.len() < 12 && !ips.contains(&ip) {
-                    ips.push(ip);
-                }
-            }
-            if let Some(ip) = assignment
-                .floating_ip
-                .and_then(|x| x.ip_address.parse::<std::net::IpAddr>().ok())
-            {
-                if public_ips.len() < 12 && !public_ips.contains(&ip) {
-                    public_ips.push(ip);
-                }
-            }
-        }
         Ok(ResourceDetails {
             name: label(row.resource.name),
             status: label(row.resource.status.map(|s| s.to_ascii_uppercase())),
@@ -423,8 +403,6 @@ impl Api {
             networks,
             metadata_error,
             ports,
-            ips: ips.into_iter().map(|v| v.to_string()).collect(),
-            public_ips: public_ips.into_iter().map(|v| v.to_string()).collect(),
         })
     }
 
@@ -552,12 +530,8 @@ impl Api {
         let mut networks: Vec<NetworkDetail> = Vec::new();
         for interface in interfaces {
             let network_id = interface.network_id.as_deref().filter(|id| valid_id(id));
-            let subnets = interface.ip_assignments.as_deref().unwrap_or_default();
-            if network_id.is_none()
-                && !subnets
-                    .iter()
-                    .any(|s| s.subnet_id.as_deref().is_some_and(valid_id))
-            {
+            let assignments = interface.ip_assignments.as_deref().unwrap_or_default();
+            if network_id.is_none() && assignments.is_empty() {
                 continue;
             }
             let index = networks
@@ -569,7 +543,7 @@ impl Api {
                             id: id.into(),
                             name: None,
                         }),
-                        subnets: vec![],
+                        ..NetworkDetail::default()
                     });
                     networks.len() - 1
                 });
@@ -579,69 +553,44 @@ impl Api {
                     network.name = clean_name(interface.network_name.as_ref());
                 }
             }
-            for subnet in subnets {
-                let Some(id) = subnet.subnet_id.as_deref().filter(|id| valid_id(id)) else {
-                    continue;
-                };
-                let name = clean_name(subnet.subnet_name.as_ref());
-                if let Some(existing) = group.subnets.iter_mut().find(|s| s.id == id) {
-                    if existing.name.is_none() {
-                        existing.name = name;
+            for assignment in assignments {
+                if let Some(id) = assignment.subnet_id.as_deref().filter(|id| valid_id(id)) {
+                    if !group.subnet_ids.iter().any(|known| known == id) {
+                        group.subnet_ids.push(id.into());
                     }
-                } else {
-                    group.subnets.push(NamedId {
-                        id: id.into(),
-                        name,
-                    });
+                }
+                add_ip(&mut group.ips, &assignment.ip_address);
+                if let Some(ip) = &assignment.floating_ip {
+                    add_ip(&mut group.floating_ips, &ip.ip_address);
                 }
             }
         }
-
+        networks.retain(|group| {
+            group.network.is_some()
+                || !group.subnet_ids.is_empty()
+                || !group.ips.is_empty()
+                || !group.floating_ips.is_empty()
+        });
         let Some(region) = region else {
             return (networks, None);
         };
-        // Never let optional names hold the whole card open through many timeouts.
+        // Names are optional and share a bounded lookup budget. Subnet IDs need no lookup.
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut names = HashMap::new();
         let mut issue = None;
-        for group in &networks {
-            for (collection, reference) in group
-                .network
-                .iter()
-                .map(|r| ("networks", r))
-                .chain(group.subnets.iter().map(|r| ("subnets", r)))
-            {
-                if let Some(name) = &reference.name {
-                    names.insert((collection, reference.id.clone()), Some(name.clone()));
-                }
+        for reference in networks
+            .iter_mut()
+            .filter_map(|group| group.network.as_mut())
+            .filter(|reference| reference.name.is_none())
+            .take(12)
+        {
+            let budget = deadline.saturating_duration_since(Instant::now());
+            if budget.is_zero() {
+                break;
             }
-        }
-        let mut requests = 0;
-        for group in &mut networks {
-            for (collection, reference) in group
-                .network
-                .iter_mut()
-                .map(|r| ("networks", r))
-                .chain(group.subnets.iter_mut().map(|r| ("subnets", r)))
-            {
-                let name = names
-                    .entry((collection, reference.id.clone()))
-                    .or_insert_with(|| {
-                        let budget = deadline.saturating_duration_since(Instant::now());
-                        if requests >= 12 || budget.is_zero() {
-                            return None;
-                        }
-                        requests += 1;
-                        match self.lookup_name(collection, project, region, &reference.id, budget) {
-                            Ok(name) => name,
-                            Err(error) => {
-                                issue.get_or_insert_with(|| format!("Network metadata: {error}"));
-                                None
-                            }
-                        }
-                    });
-                if reference.name.is_none() {
-                    reference.name.clone_from(name);
+            match self.lookup_name("networks", project, region, &reference.id, budget) {
+                Ok(name) => reference.name = name,
+                Err(error) => {
+                    issue.get_or_insert_with(|| format!("Network metadata: {error}"));
                 }
             }
         }
@@ -806,6 +755,15 @@ impl Api {
     }
 }
 
+fn add_ip(ips: &mut Vec<String>, raw: &str) {
+    if let Ok(ip) = raw.parse::<std::net::IpAddr>() {
+        let ip = ip.to_string();
+        if ips.len() < 12 && !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+}
+
 fn inventory_row(project_id: u64, kind: Kind, r: ResourceRow) -> Resource {
     let ip = r
         .interfaces
@@ -823,6 +781,17 @@ fn inventory_row(project_id: u64, kind: Kind, r: ResourceRow) -> Resource {
         created_at: label(r.created_at).into(),
         id: label(Some(r.id)).into(),
         ip: label(ip).into(),
+        tags: r
+            .tags
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, value)| {
+                let clean =
+                    |text: &str| text.chars().filter(|c| !c.is_control()).collect::<String>();
+                let key = clean(&key);
+                (!key.trim().is_empty()).then(|| (key, clean(&value)))
+            })
+            .collect(),
     }
 }
 
@@ -1019,6 +988,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn inventory_tags_come_from_both_existing_list_routes() {
+        let (url, task) = mock(vec![
+            (
+                "/cloud/v1/projects/7/instances?limit=100&offset=0",
+                200,
+                r#"{"results":[{"id":"vm","tags":{"suite":"terraform","env":"test","empty":""},"system_tags":{"hidden":"value"}},{"id":"none","tags":null},{"id":"missing"}]}"#,
+            ),
+            (
+                "/cloud/v1/projects/7/instances?limit=100&offset=3",
+                200,
+                r#"{"results":[]}"#,
+            ),
+            (
+                "/cloud/v1/projects/7/baremetal/servers?limit=100&offset=0",
+                200,
+                r#"{"results":[{"id":"bm","tags":{"owner":"q\u001ba"}},{"id":"empty","tags":{}}]}"#,
+            ),
+            (
+                "/cloud/v1/projects/7/baremetal/servers?limit=100&offset=2",
+                200,
+                r#"{"results":[]}"#,
+            ),
+        ]);
+        let client = Api::new_inner(&url, "synthetic-test-key", true).unwrap();
+        let vm = client.resources(7, Kind::Vm).unwrap();
+        assert_eq!(
+            vm[0].tags,
+            [
+                ("empty".into(), "".into()),
+                ("env".into(), "test".into()),
+                ("suite".into(), "terraform".into())
+            ]
+        );
+        assert!(vm[1].tags.is_empty());
+        assert!(vm[2].tags.is_empty());
+        let bm = client.resources(7, Kind::BareMetal).unwrap();
+        assert_eq!(bm[0].tags, [("owner".into(), "qa".into())]);
+        assert!(bm[1].tags.is_empty());
+        task.join().unwrap();
+    }
+
+    #[test]
     fn loads_instances_and_bare_metal_on_documented_global_paths() {
         let (url, task) = mock(vec![
             (
@@ -1084,8 +1095,9 @@ pub(crate) mod tests {
         assert_eq!(vm.volumes.len(), 1);
         assert_eq!(vm.volumes[0].id, "volume-1");
         assert_eq!(vm.volumes[0].size_gib, None);
-        assert_eq!(vm.ips, ["192.0.2.8"]);
-        assert_eq!(vm.public_ips, ["203.0.113.9"]);
+        assert!(vm.networks[0].network.is_none());
+        assert_eq!(vm.networks[0].ips, ["192.0.2.8"]);
+        assert_eq!(vm.networks[0].floating_ips, ["203.0.113.9"]);
         let bm = client
             .resource_details(&DetailKey {
                 project_id: 7,
@@ -1195,18 +1207,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn detail_batch_resolves_distinct_networks_and_subnets_without_losing_missing_ids() {
+    fn detail_batch_groups_ips_and_subnet_ids_by_network_without_subnet_requests() {
         let (url, task) = mock(vec![
             (
                 "/cloud/v1/projects/7/baremetal/servers/bm-1",
                 200,
                 r#"{
               "id":"bm-1","region_id":12,"interfaces":[
-                {"network_id":"net-1","ip_assignments":[{"ip_address":"192.0.2.4","subnet_id":"subnet-1"}]},
+                {"network_id":"net-1","ip_assignments":[{"ip_address":"192.0.2.4","subnet_id":"subnet-1","floating_ip":{"ip_address":"203.0.113.9"}}]},
                 {"network_id":"net-1","ip_assignments":[
                   {"ip_address":"192.0.2.5","subnet_id":"subnet-1"},
                   {"ip_address":"192.0.2.6","subnet_id":"subnet-2"}]},
-                {"network_id":"net-2","network_name":"Already named"}
+                {"network_id":"net-2","ip_assignments":[{"ip_address":"198.51.100.1","subnet_id":"subnet-3","subnet_name":"Not shown"}]}
               ]
             }"#,
             ),
@@ -1216,14 +1228,9 @@ pub(crate) mod tests {
                 r#"{"id":"net-1","name":"QA private"}"#,
             ),
             (
-                "/cloud/v1/subnets/7/12/subnet-1",
-                200,
-                r#"{"id":"subnet-1","name":"QA IPv4"}"#,
-            ),
-            (
-                "/cloud/v1/subnets/7/12/subnet-2",
+                "/cloud/v1/networks/7/12/net-2",
                 404,
-                r#"{"request_id":"test-s404"}"#,
+                r#"{"request_id":"test-n404"}"#,
             ),
         ]);
         let client = Api::new_inner(&url, "synthetic-test-key", true).unwrap();
@@ -1234,30 +1241,29 @@ pub(crate) mod tests {
                 id: "bm-1".into(),
             })
             .unwrap();
-        assert_eq!(result.ips, ["192.0.2.4", "192.0.2.5", "192.0.2.6"]);
+        assert_eq!(
+            result.networks[0].ips,
+            ["192.0.2.4", "192.0.2.5", "192.0.2.6"]
+        );
+        assert_eq!(result.networks[0].floating_ips, ["203.0.113.9"]);
+        assert_eq!(result.networks[1].ips, ["198.51.100.1"]);
+        assert!(result.networks[1].floating_ips.is_empty());
         assert_eq!(result.networks.len(), 2);
         let net = result.networks[0].network.as_ref().unwrap();
         assert_eq!(
             (net.id.as_str(), net.name.as_deref()),
             ("net-1", Some("QA private"))
         );
-        assert_eq!(result.networks[0].subnets.len(), 2);
-        assert_eq!(
-            result.networks[0].subnets[0].name.as_deref(),
-            Some("QA IPv4")
-        );
-        assert_eq!(result.networks[0].subnets[1].id, "subnet-2");
-        assert_eq!(result.networks[0].subnets[1].name, None);
+        assert_eq!(result.networks[0].subnet_ids, ["subnet-1", "subnet-2"]);
+        assert_eq!(result.networks[1].subnet_ids, ["subnet-3"]);
+        assert_eq!(result.networks[1].network.as_ref().unwrap().id, "net-2");
+        assert!(result.networks[1].network.as_ref().unwrap().name.is_none());
         assert!(result
             .metadata_error
             .as_deref()
             .unwrap()
-            .contains("test-s404"));
-        assert_eq!(
-            result.networks[1].network.as_ref().unwrap().name.as_deref(),
-            Some("Already named")
-        );
-        assert_eq!(client.request_logs().len(), 4);
+            .contains("test-n404"));
+        assert_eq!(client.request_logs().len(), 3);
         task.join().unwrap();
     }
 

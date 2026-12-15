@@ -491,16 +491,6 @@ fn reuse_metadata(fresh: &mut ResourceDetails, previous: &ResourceDetails) {
                     .and_then(|old| old.name.clone());
             }
         }
-        for reference in &mut network.subnets {
-            if reference.name.is_none() {
-                reference.name = previous
-                    .networks
-                    .iter()
-                    .flat_map(|n| &n.subnets)
-                    .find(|old| old.id == reference.id)
-                    .and_then(|old| old.name.clone());
-            }
-        }
     }
 }
 
@@ -800,6 +790,7 @@ mod tests {
                 created_at: "—".into(),
                 id: "vm-b".into(),
                 ip: "—".into(),
+                tags: Vec::new(),
             }]),
         );
         assert_eq!(app.selected().unwrap().name, "live-vm-b");

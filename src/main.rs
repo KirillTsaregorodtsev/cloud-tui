@@ -398,44 +398,64 @@ fn draw_content(frame: &mut Frame, app: &App, elapsed: Duration) {
         let view = app.active_detail();
         let text = match app.selected() {
             Some(r) if app.live && app.detail => detail_lines(app, r, view),
-            Some(r) => vec![
-                Line::from(r.name.as_ref().cyan().bold()),
-                Line::default(),
-                Line::from(format!("Region  {}", r.region)),
-                Line::from(format!("Keystone  {}", app.keystone_name(r))),
-                Line::from(vec![
-                    Span::raw("Status  "),
-                    r.status.as_ref().fg(status_color(&r.status)),
-                ]),
-                Line::from(format!("Created  {}", r.created_at)),
-                Line::from(format!("IP      {}", r.ip)),
-                Line::default(),
-                Line::from("Resource ID".dark_gray()),
-                Line::from(if app.detail {
-                    r.id.to_string()
-                } else {
-                    short_id(&r.id)
-                }),
-                Line::default(),
-                Line::from(
-                    if app.detail {
-                        "Esc closes details"
-                    } else {
-                        if app.live {
-                            "Enter loads details"
-                        } else {
-                            "Enter shows the full ID"
-                        }
+            Some(r) => {
+                let mut preview = vec![
+                    Line::from(r.name.as_ref().cyan().bold()),
+                    Line::default(),
+                    Line::from(format!("Region  {}", r.region)),
+                    Line::from(format!("Keystone  {}", app.keystone_name(r))),
+                    Line::from(vec![
+                        Span::raw("Status  "),
+                        r.status.as_ref().fg(status_color(&r.status)),
+                    ]),
+                    Line::from(format!("Created  {}", r.created_at)),
+                    Line::from(format!("IP      {}", r.ip)),
+                    Line::default(),
+                ];
+                if !r.tags.is_empty() {
+                    preview.push(Line::from("TAGS".cyan().bold()));
+                    for (key, value) in &r.tags {
+                        preview.push(Line::from(vec![
+                            format!("  {key:8}").gray(),
+                            Span::raw("  "),
+                            Span::raw(if value.is_empty() {
+                                "—"
+                            } else {
+                                value.as_str()
+                            }),
+                        ]));
                     }
-                    .dark_gray(),
-                ),
-            ],
+                    preview.push(Line::default());
+                }
+                preview.extend([
+                    Line::from("Resource ID".dark_gray()),
+                    Line::from(if app.detail {
+                        r.id.to_string()
+                    } else {
+                        short_id(&r.id)
+                    }),
+                    Line::default(),
+                    Line::from(
+                        if app.detail {
+                            "Esc closes details"
+                        } else {
+                            if app.live {
+                                "Enter loads details"
+                            } else {
+                                "Enter shows the full ID"
+                            }
+                        }
+                        .dark_gray(),
+                    ),
+                ]);
+                preview
+            }
             None => vec![Line::from("No selected resource").dark_gray()],
         };
         let scroll = app.detail_scroll.min(text.len().saturating_sub(1) as u16);
         frame.render_widget(
             Paragraph::new(text)
-                .wrap(Wrap { trim: true })
+                .wrap(Wrap { trim: false })
                 .scroll((scroll, 0))
                 .block(Block::default().borders(Borders::ALL).title(if app.detail {
                     if app.live {
@@ -599,40 +619,50 @@ fn detail_lines<'a>(
             field("Created  ", data.created_at.clone()),
             field("Updated  ", data.updated_at.clone()),
             Line::default(),
-            Line::from("NETWORK".cyan().bold()),
-            field("Ports    ", data.ports.to_string()),
-            field(
-                "IPs      ",
-                if data.ips.is_empty() {
-                    "—".into()
-                } else {
-                    data.ips.join(", ")
-                },
-            ),
-            field(
-                "Floating ",
-                if data.public_ips.is_empty() {
-                    "—".into()
-                } else {
-                    data.public_ips.join(", ")
-                },
-            ),
+            Line::from(vec![
+                "NETWORK".cyan().bold(),
+                format!(
+                    " · {} {}",
+                    data.ports,
+                    if data.ports == 1 { "port" } else { "ports" }
+                )
+                .gray(),
+            ]),
         ]);
         for group in &data.networks {
+            lines.push(Line::default());
+            let heading = match &group.network {
+                Some(network) => network.name.as_deref().unwrap_or("Unnamed network"),
+                None => "Network not identified",
+            };
+            lines.push(Line::from(heading.light_cyan().bold()));
+            for ip in &group.ips {
+                lines.push(Line::from(vec![
+                    "  IP          ".gray(),
+                    ip.as_str().bold(),
+                ]));
+            }
+            for ip in &group.floating_ips {
+                lines.push(Line::from(vec![
+                    "  Floating IP ".gray(),
+                    ip.as_str().light_magenta().bold(),
+                ]));
+            }
             if let Some(network) = &group.network {
-                lines.push(field(
-                    "Network  ",
-                    network.name.clone().unwrap_or_else(|| "—".into()),
-                ));
-                lines.push(field("  ID     ", network.id.clone()));
+                lines.push(Line::from(vec![
+                    "  Network ID  ".dark_gray(),
+                    network.id.as_str().gray(),
+                ]));
             }
-            for subnet in &group.subnets {
-                lines.push(field(
-                    "Subnet   ",
-                    subnet.name.clone().unwrap_or_else(|| "—".into()),
-                ));
-                lines.push(field("  ID     ", subnet.id.clone()));
+            for subnet_id in &group.subnet_ids {
+                lines.push(Line::from(vec![
+                    "  Subnet ID   ".dark_gray(),
+                    subnet_id.as_str().gray(),
+                ]));
             }
+        }
+        if data.networks.is_empty() {
+            lines.push(Line::from("No network details".dark_gray()));
         }
         lines.push(Line::default());
         if row.kind == Kind::Vm {
@@ -810,6 +840,34 @@ mod tests {
     }
 
     #[test]
+    fn inventory_preview_renders_separate_tag_rows_for_both_tabs() {
+        for (kind, tab) in [(Kind::Vm, '1'), (Kind::BareMetal, '2')] {
+            let mut app = App::default();
+            app.apply(KeyCode::Char(tab));
+            let row = app
+                .resources
+                .iter_mut()
+                .find(|r| r.kind == kind && r.project_id == 0)
+                .unwrap();
+            row.tags = vec![
+                ("env".into(), "preprod".into()),
+                ("suite".into(), "terraform".into()),
+            ];
+            let preview = lines(&app, Duration::ZERO, 120, 24);
+            let position =
+                |needle: &str| preview.iter().position(|row| row.contains(needle)).unwrap();
+            let t = position("TAGS");
+            assert!(position("IP      ") < t && t < position("Resource ID"));
+            assert!(preview[t + 1].contains("env") && preview[t + 1].contains("preprod"));
+            assert!(preview[t + 2].contains("suite") && preview[t + 2].contains("terraform"));
+            app.apply(KeyCode::Down);
+            assert!(!lines(&app, Duration::ZERO, 120, 24)
+                .iter()
+                .any(|line| line.contains("TAGS")));
+        }
+    }
+
+    #[test]
     fn t_cycles_themes_without_touching_filter_or_project() {
         let mut app = App::default();
         for name in ["Terminal", "Nord", "Dracula", "Terminal"] {
@@ -862,7 +920,11 @@ mod tests {
     #[test]
     fn vm_card_keeps_ips_and_displays_networks_volumes_and_image_separately() {
         use cloud_tui::app::{DetailKey, NamedId, NetworkDetail, ResourceDetails, VolumeDetail};
-        let app = App::default();
+        let mut app = App {
+            live: true,
+            detail: true,
+            ..App::default()
+        };
         let row = app.selected().unwrap();
         let view = DetailView {
             key: DetailKey::from(row),
@@ -883,10 +945,9 @@ mod tests {
                         id: "net-1".into(),
                         name: Some("Private".into()),
                     }),
-                    subnets: vec![NamedId {
-                        id: "subnet-1".into(),
-                        name: Some("IPv4".into()),
-                    }],
+                    subnet_ids: vec!["subnet-1".into()],
+                    ips: vec!["192.0.2.8".into()],
+                    floating_ips: vec!["203.0.113.9".into()],
                 }],
                 volumes: vec![
                     VolumeDetail {
@@ -903,22 +964,25 @@ mod tests {
                     },
                 ],
                 ports: 1,
-                ips: vec!["192.0.2.8".into()],
-                public_ips: vec!["203.0.113.9".into()],
             }),
         };
-        let rendered = detail_lines(&app, row, Some(&view))
+        let card = detail_lines(&app, row, Some(&view));
+        let fg = |sample: &str| {
+            card.iter()
+                .flat_map(|line| &line.spans)
+                .find(|span| span.content == sample)
+                .and_then(|span| span.style.fg)
+        };
+        assert_eq!(fg("Private"), Some(Color::LightCyan));
+        assert_eq!(fg("203.0.113.9"), Some(Color::LightMagenta));
+        assert_eq!(fg("net-1"), Some(Color::Gray));
+        let rendered = card
             .into_iter()
             .map(|line| line.to_string())
             .collect::<Vec<_>>()
             .join("\n");
         for text in [
-            "IPs      192.0.2.8",
-            "Floating 203.0.113.9",
-            "Network  Private",
-            "Subnet   IPv4",
-            "net-1",
-            "subnet-1",
+            "NETWORK · 1 port\n\nPrivate\n  IP          192.0.2.8\n  Floating IP 203.0.113.9\n  Network ID  net-1\n  Subnet ID   subnet-1",
             "Boot  25 GiB · ssd_hiiops",
             "ID       boot-1",
             "Data  100 GiB · standard",
@@ -930,6 +994,17 @@ mod tests {
         assert!(rendered.find("NETWORK").unwrap() < rendered.find("VOLUMES").unwrap());
         assert!(rendered.find("VOLUMES").unwrap() < rendered.find("IMAGE").unwrap());
         assert!(!rendered.contains("STORAGE"));
+        assert!(!rendered.contains("IPv4"));
+        app.detail_view = Some(view);
+        for width in [65, 120] {
+            let screen = lines(&app, Duration::ZERO, width, 29);
+            assert!(screen
+                .iter()
+                .any(|row| row.contains("│  Floating IP 203.0.113.9")));
+            assert!(screen
+                .iter()
+                .any(|row| row.contains("│  Subnet ID   subnet-1")));
+        }
     }
 
     #[test]
